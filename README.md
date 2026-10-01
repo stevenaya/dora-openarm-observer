@@ -4,42 +4,36 @@ A [Dora](https://dora-rs.ai/) node that collects the last observation for OpenAr
 
 ## Usage
 
-The node sends `observation` that has the last data of all used arms and
-cameras for each `tick`. It sends nothing until all of the following are
-satisfied:
+Connect `arm_right` / `arm_left` to the arm's `state` output: a length-one
+Arrow struct containing `qpos: list<float32>`. Additional state fields are
+ignored; flat position arrays are not accepted. Camera inputs contain JPEG
+bytes, decoded in parallel and emitted as flattened RGB lists.
 
-- It received `start` by `command`. `stop` by `command` stops sending again.
-- It received data from all used arms and cameras.
-- No used arm reports `stopped` by `arm_right_status`/`arm_left_status`.
+Connect `command` and each configured `arm_<side>_status` as well as `tick`.
+After `start`, output waits for all configured arms to report `started` or
+`aligned` for the current attempt (when `episode_attempt_id` is supplied),
+then waits for fresh arm and camera samples. `stop`, `intervene`, and `quit`
+pause output and clear history. Startup samples are not reused.
 
-The used cameras are the connected `camera_*` inputs: `camera_wrist_right`,
-`camera_wrist_left`, `camera_head_right`, `camera_head_left` and
-`camera_ceiling`. Don't connect a camera that never sends data because the
-node waits for it forever. A wrist camera is used only when its arm is also
-used. You can choose the used arms by `--arms` (`ARMS`): `right,left`
-(default), `right` or `left`.
+## Observation History
 
-For example, OpenArm on a pedestal doesn't have the ceiling camera, so
-`camera_ceiling` isn't connected:
+By default, `observation` contains one current row. To include an earlier row:
 
 ```yaml
-- id: observer
-  path: dora-openarm-observer
-  inputs:
-    tick: dora/timer/millis/33
-    arm_right: arm-right/position
-    arm_left: arm-left/position
-    camera_wrist_right: camera-wrist-right/image
-    camera_wrist_left: camera-wrist-left/image
-    camera_head_right: camera-head-stereo-splitter/image_1
-    camera_head_left: camera-head-stereo-splitter/image_0
-    command: evaluation-ui/arm_command
-    arm_right_status: arm-right/status
-    arm_left_status: arm-left/status
-    task_prompt: evaluation-ui/task_prompt
-  outputs:
-    - observation
+args: "--policy-history-hz 30 --policy-history-delta-indices=-32,0"
 ```
+
+This selects the nearest available snapshot about 32 frames earlier, followed
+by the current snapshot. Offsets must be non-positive. Missing startup history
+uses the earliest snapshot from the current episode; output rows follow offset
+order. The defaults are `30.0` Hz and `0`, also configurable through
+`POLICY_HISTORY_HZ` and `POLICY_HISTORY_DELTA_INDICES`.
+
+Metadata carries `episode_number`, optional `episode_attempt_id`, `history_hz`,
+and comma-separated `history_delta_indices` / `history_timestamps`. Timestamps
+are observer snapshot times in Unix nanoseconds, not sensor capture times.
+Each output row retains its snapshot's `id`; padded rows can repeat IDs/times.
+Position-only consumers use the output `position` field (right arm, then left).
 
 ## License
 
