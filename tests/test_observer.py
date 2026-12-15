@@ -18,6 +18,9 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import datetime
+import json
+import math
 
 import cv2
 import numpy as np
@@ -29,7 +32,6 @@ from dora_openarm_observer.main import (
     _ObservationSnapshot,
     _build_output,
     _build_snapshot,
-    _parse_delta_indices,
     _qpos,
     _select_history_items,
 )
@@ -38,15 +40,21 @@ from dora_openarm_observer.main import (
 QPOS_TYPE = pa.struct([("qpos", pa.list_(pa.float32()))])
 
 
-def _camera_event(value):
+def _camera_event(value, source_timestamp=0):
     image = np.full((2, 3, 3), value, dtype=np.uint8)
     encoded, jpeg = cv2.imencode(".jpg", image)
     assert encoded
-    return {"value": pa.array(jpeg, type=pa.uint8())}
+    return {
+        "value": pa.array(jpeg.reshape(-1), type=pa.uint8()),
+        "source_timestamp": source_timestamp,
+    }
 
 
-def _qpos_event(values):
-    return {"value": pa.array([{"qpos": values}], type=QPOS_TYPE)}
+def _qpos_event(values, source_timestamp=0):
+    return {
+        "value": pa.array([{"qpos": values}], type=QPOS_TYPE),
+        "source_timestamp": source_timestamp,
+    }
 
 
 @pytest.mark.parametrize("arms", [("right", "left"), ("right",)])
@@ -72,11 +80,11 @@ def test_start_waits_for_current_arms_and_fresh_observations(
 
     def samples(value):
         for side in arms:
-            event(f"arm_{side}", _qpos_event([value] * 8)["value"])
+            event(f"arm_{side}", _qpos_event([value] * 8)["value"], {"timestamp": value})
         for camera in observer.CAMERA_ORDER:
             if camera == "camera_wrist_left" and "left" not in arms:
                 continue
-            event(camera, _camera_event(value)["value"])
+            event(camera, _camera_event(value)["value"], {"timestamp": value})
 
     for side in arms:
         status(side, "started")  # Startup status must not satisfy the next Start.
@@ -108,7 +116,7 @@ def test_start_waits_for_current_arms_and_fresh_observations(
         event("tick")
 
     monkeypatch.setattr(observer.dora, "Node", lambda: node)
-    monkeypatch.setattr("sys.argv", ["observer", "--arms", ",".join(arms)])
+    monkeypatch.setenv("OBSERVER", json.dumps({"arms": list(arms)}))
     observer.main()
     assert len(outputs) == 4
     for index, (value, metadata) in enumerate(outputs):
@@ -129,7 +137,7 @@ def test_parallel_decode_preserves_mainline_output_format():
         "camera_wrist_left": _camera_event(20),
         "camera_head_left": _camera_event(30),
         "camera_head_right": _camera_event(40),
-        "camera_ceiling": _camera_event(50),
+        "camera_ceiling": _camera_event(50, source_timestamp=5),
         "id": 7,
     }
     metadata = {}
@@ -157,6 +165,15 @@ def test_parallel_decode_preserves_mainline_output_format():
     assert metadata["camera_ceiling.encoding"] == "rgb8"
     assert metadata["camera_ceiling.height"] == 2
     assert metadata["camera_ceiling.width"] == 3
+    assert json.loads(metadata["source_timestamps"]) == {
+        "state_right": [0],
+        "state_left": [0],
+        "camera_wrist_right": [0],
+        "camera_wrist_left": [0],
+        "camera_head_left": [0],
+        "camera_head_right": [0],
+        "camera_ceiling": [5],
+    }
 
 
 @pytest.mark.parametrize("ending", ["quit", "STOP"])
@@ -181,7 +198,7 @@ def test_quit_exits_without_waiting_for_timer_close(monkeypatch, ending):
 
     monkeypatch.setattr(observer.dora, "Node", events)
     monkeypatch.setattr(observer, "ThreadPoolExecutor", DecodePool)
-    monkeypatch.setattr("sys.argv", ["observer"])
+    monkeypatch.delenv("OBSERVER", raising=False)
     observer.main()
     assert len(pools) == 1
     assert pools[0].shutdown_options == {"wait": True}
@@ -252,11 +269,6 @@ def test_history_selects_nearest_available_frames():
     assert selected_timestamps == [1_000_000_000, 2_000_000_000]
 
 
-def test_future_history_offsets_are_rejected():
-    with pytest.raises(ValueError, match="non-positive"):
-        _parse_delta_indices("0,1")
-
-
 def test_selected_snapshots_build_one_dense_history_output():
     snapshots = [
         _ObservationSnapshot(
@@ -266,6 +278,7 @@ def test_selected_snapshots_build_one_dense_history_output():
             phase_classifier_type=None,
             task_prompt=f"task-{index}",
             observation_id=index,
+            source_timestamps={"state_right": index * 10, "camera_ceiling": index * 100},
         )
         for index in (1, 2)
     ]
@@ -281,7 +294,129 @@ def test_selected_snapshots_build_one_dense_history_output():
     assert output.field("task_prompt").to_pylist() == ["task-1", "task-2"]
     assert output.field("id").to_pylist() == [1, 2]
     assert metadata == {
+        "source_timestamps": '{"state_right":[10,20],"camera_ceiling":[100,200]}',
         "camera_ceiling.encoding": "rgb8",
         "camera_ceiling.height": 2,
         "camera_ceiling.width": 3,
     }
+
+
+def test_observation_metadata_contract(monkeypatch):
+    """Rows run oldest to newest and carry snapshot and source times."""
+    outputs, events = [], []
+    day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def add(name, value=None, metadata=None):
+        events.append(
+            {"type": "INPUT", "id": name, "value": value, "metadata": metadata or {}}
+        )
+
+    def frame_time(index, camera):
+        # dora-rs attaches the message send time to every event as a datetime.
+        return day + datetime.timedelta(milliseconds=33 * index, microseconds=camera)
+
+    def samples(index):
+        for side, offset in (("right", 1), ("left", 2)):
+            add(
+                f"arm_{side}",
+                _qpos_event([float(index)] * 8)["value"],
+                # The arm driver's snapshot time wins over the message time.
+                {
+                    "timestamp": frame_time(index, 0),
+                    "observation_timestamp": 1_000 * index + offset,
+                },
+            )
+        for number, camera in enumerate(observer.CAMERA_ORDER):
+            add(
+                camera,
+                _camera_event(index)["value"],
+                {"timestamp": frame_time(index, number), "encoding": "jpeg"},
+            )
+        add("tick")
+
+    identity = {"episode_attempt_id": "attempt", "episode_number": 4}
+    add("command", pa.array(["start"]), identity)
+    for side in ("right", "left"):
+        add(f"arm_{side}_status", pa.array(["started"]), identity)
+    for index in range(3):
+        samples(index)
+
+    class Node(list):
+        def send_output(self, name, value, metadata):
+            assert name == "observation"
+            outputs.append((value, dict(metadata)))
+
+    ticks = [1_000_000_000 + round(index * 1e9 / 30) for index in range(3)]
+    clock = iter(ticks)
+    monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
+    monkeypatch.setattr(observer.dora, "Node", lambda: Node(events))
+    monkeypatch.setenv("OBSERVER", json.dumps({"history_delta_indices": [-1, 0]}))
+    observer.main()
+
+    def camera_ns(index, number):
+        return math.ceil(frame_time(index, number).timestamp() * 1_000_000_000)
+
+    assert len(outputs) == 3
+    value, metadata = outputs[-1]
+    assert value.field("position").to_pylist() == [[1.0] * 16, [2.0] * 16]
+    assert value.field("id").to_pylist() == [1, 2]
+    expected_sources = {
+        "state_right": [1_001, 2_001],
+        "state_left": [1_002, 2_002],
+        **{
+            camera: [camera_ns(1, number), camera_ns(2, number)]
+            for number, camera in enumerate(observer.CAMERA_ORDER)
+        },
+    }
+    sources = metadata.pop("source_timestamps")
+    assert isinstance(sources, str)
+    assert json.loads(sources) == expected_sources
+    assert list(json.loads(sources)) == [
+        "state_right",
+        "state_left",
+        *observer.CAMERA_ORDER,
+    ]
+    camera_metadata = {}
+    for camera in observer.CAMERA_ORDER:
+        camera_metadata[f"{camera}.encoding"] = "rgb8"
+        camera_metadata[f"{camera}.height"] = 2
+        camera_metadata[f"{camera}.width"] = 3
+    assert metadata == {
+        "episode_number": 4,
+        "episode_attempt_id": "attempt",
+        "timestamp": ticks[2],
+        "history_hz": 30.0,
+        "history_delta_indices": "-1,0",
+        "history_timestamps": [ticks[1], ticks[2]],
+        **camera_metadata,
+    }
+    assert all(type(item) is int for item in metadata["history_timestamps"])
+    assert metadata["history_timestamps"][-1] == metadata["timestamp"]
+    # The first observation pads the missing older row with the episode's first.
+    first = outputs[0][1]
+    assert first["history_timestamps"] == [ticks[0], ticks[0]]
+    assert json.loads(first["source_timestamps"])["state_right"] == [1, 1]
+
+
+def test_joint_state_source_time_follows_the_locked_field(monkeypatch):
+    """A sample without the selected field stops the observer, as in the recorder."""
+    events = [
+        {
+            "type": "INPUT",
+            "id": "arm_right",
+            "value": _qpos_event([0.0] * 8)["value"],
+            "metadata": {"timestamp": 1, "observation_timestamp": 2},
+        },
+        {
+            "type": "INPUT",
+            "id": "arm_left",
+            "value": _qpos_event([0.0] * 8)["value"],
+            "metadata": {"timestamp": 3},
+        },
+    ]
+    monkeypatch.setattr(observer.dora, "Node", lambda: events)
+    monkeypatch.delenv("OBSERVER", raising=False)
+    with pytest.raises(
+        ValueError, match="arm_left.*locked timestamp field 'observation_timestamp'"
+    ):
+        observer.main()
