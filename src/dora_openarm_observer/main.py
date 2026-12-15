@@ -14,16 +14,18 @@
 
 """Node to collect the last observation."""
 
-import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import cv2
 import dora
+import json
 import numpy as np
-import os
 import pyarrow as pa
 import time
+
+from . import config
+from .source_time import SourceTime
 
 
 START_COMMANDS = {"start"}
@@ -36,6 +38,9 @@ CAMERA_ORDER = (
     "camera_head_right",
     "camera_ceiling",
 )
+# Arm inputs and the names of their joint-state streams in source_timestamps.
+# Cameras use their input (= image field) names.
+ARM_STREAMS = {"arm_right": "state_right", "arm_left": "state_left"}
 
 
 @dataclass(frozen=True)
@@ -46,6 +51,8 @@ class _ObservationSnapshot:
     phase_classifier_type: pa.DataType | None
     task_prompt: str | None
     observation_id: int
+    # Source time (ns) of the sample each stream contributed to this snapshot.
+    source_timestamps: dict[str, int]
 
 
 def _reset_observation(observation, arms):
@@ -90,7 +97,8 @@ def _build_snapshot(
 ):
     """Decode one observation into a history snapshot.
 
-    observation keys (all values are dora events with a "value" field):
+    observation keys (all values but "id" hold the sample's Arrow "value" and
+    its "source_timestamp" in ns):
       "arm_right"          – pa.StructArray with qpos, len 1
       "arm_left"           – pa.StructArray with qpos, len 1
       "camera_wrist_right" – JPEG-encoded uint8 flat array, 960×600
@@ -104,13 +112,16 @@ def _build_snapshot(
     consumed in canonical camera order.
     """
     position_arrays = []
-    if "arm_right" in observation:
-        position_arrays.append(_qpos(observation["arm_right"]["value"]).to_numpy())
-    if "arm_left" in observation:
-        position_arrays.append(_qpos(observation["arm_left"]["value"]).to_numpy())
+    source_timestamps = {}
+    for name, stream in ARM_STREAMS.items():
+        if name in observation:
+            position_arrays.append(_qpos(observation[name]["value"]).to_numpy())
+            source_timestamps[stream] = observation[name]["source_timestamp"]
     position = np.concatenate(position_arrays).astype(np.float32, copy=False)
 
     camera_names = tuple(name for name in CAMERA_ORDER if name in observation)
+    for name in camera_names:
+        source_timestamps[name] = observation[name]["source_timestamp"]
     futures = {
         name: decode_pool.submit(
             _decode_camera,
@@ -141,6 +152,7 @@ def _build_snapshot(
         phase_classifier_type=phase_type,
         task_prompt=task_prompt,
         observation_id=observation["id"],
+        source_timestamps=source_timestamps,
     )
 
 
@@ -158,10 +170,29 @@ def _list_array(rows, numpy_dtype, arrow_type):
     )
 
 
+def _source_timestamps(snapshots, streams):
+    """Encode per-row source times as a JSON object {stream: [ns, ...]}.
+
+    Dora metadata has no mapping type, hence the JSON string.
+    """
+    return json.dumps(
+        {
+            stream: [snapshot.source_timestamps[stream] for snapshot in snapshots]
+            for stream in streams
+        },
+        separators=(",", ":"),
+    )
+
+
 def _build_output(snapshots, metadata, *, state_snapshots=None):
-    """Construct the final selected history as one Arrow struct array."""
+    """Construct the final selected history as one Arrow struct array.
+
+    Rows are ordered oldest to newest; the last row is the current frame.
+    """
     if not snapshots:
         raise ValueError("Cannot build output from empty history")
+    streams = tuple(snapshots[-1].source_timestamps)
+    metadata["source_timestamps"] = _source_timestamps(snapshots, streams)
 
     arrays = [
         _list_array(
@@ -205,30 +236,21 @@ def _build_output(snapshots, metadata, *, state_snapshots=None):
     )
     names.append("id")
     if state_snapshots is not None:
-        offsets = _parse_delta_indices(metadata["history_delta_indices"])
-        if len(offsets) != len(snapshots) or offsets.count(0) != 1:
-            raise ValueError("Independent state history requires exactly one current image row")
         states = [np.asarray(snapshot.position, dtype=np.float32) for snapshot in state_snapshots]
-        dof = snapshots[offsets.index(0)].position.size
+        dof = snapshots[-1].position.size
         if not states or any(s.shape != (dof,) or not np.isfinite(s).all() for s in states):
             raise ValueError("State history must contain finite, matching position vectors")
-        # An optional nested matrix lives only on the current image row. Legacy
-        # position/camera columns retain their original row count and semantics.
+        # An optional nested matrix lives only on the current (last) image row.
+        # The position/camera columns keep the image history's row count.
         values = [None] * len(snapshots)
-        values[offsets.index(0)] = [s.tolist() for s in states]
+        values[-1] = [s.tolist() for s in states]
         arrays.append(pa.array(values, type=pa.list_(pa.list_(pa.float32()))))
         names.append("state_history")
+        metadata["state_history_source_timestamps"] = _source_timestamps(
+            state_snapshots,
+            tuple(stream for stream in streams if stream in ARM_STREAMS.values()),
+        )
     return pa.StructArray.from_arrays(arrays, names)
-
-
-def _parse_delta_indices(value):
-    """Parse non-positive policy history frame offsets."""
-    indices = tuple(int(item.strip()) for item in value.split(",") if item.strip())
-    if not indices:
-        raise ValueError("At least one policy history delta index is required")
-    if any(index > 0 for index in indices):
-        raise ValueError("Policy history delta indices must be non-positive")
-    return indices
 
 
 def _select_history_items(history, latest_timestamp, delta_indices, history_hz):
@@ -251,73 +273,28 @@ def _select_history_items(history, latest_timestamp, delta_indices, history_hz):
 
 def main():
     """Collect the last observation."""
-    parser = argparse.ArgumentParser(description="Collect the last observation")
-    parser.add_argument(
-        "--arms",
-        default=os.getenv("ARMS", "right,left"),
-        help="The used arms: 'right,left' (default), 'right' or 'left'",
-        type=str,
-    )
-    parser.add_argument(
-        "--policy-history-hz",
-        default=float(os.getenv("POLICY_HISTORY_HZ", "30.0")),
-        type=float,
-        help="Sampling rate used to interpret policy history offsets",
-    )
-    parser.add_argument(
-        "--policy-history-delta-indices",
-        default=os.getenv("POLICY_HISTORY_DELTA_INDICES", "0"),
-        help="Comma-separated policy history offsets, for example '-32,0'",
-    )
-    parser.add_argument(
-        "--decode-workers",
-        default=int(os.getenv("OBSERVER_DECODE_WORKERS", "4")),
-        type=int,
-        help="Persistent JPEG decode workers (default: 4)",
-    )
-    parser.add_argument(
-        "--policy-state-history-delta-indices",
-        default=os.getenv("POLICY_STATE_HISTORY_DELTA_INDICES"),
-        help="Optional independent state offsets; omitted preserves the legacy observation schema",
-    )
-    parser.add_argument(
-        "--policy-state-history-hz",
-        default=os.getenv("POLICY_STATE_HISTORY_HZ"),
-        type=float,
-        help="Independent state history frequency; defaults to policy-history-hz",
-    )
-    args = parser.parse_args()
-
-    arms = args.arms.split(",")
-    if not arms or any(arm not in {"right", "left"} for arm in arms):
-        raise ValueError("--arms must contain only 'right' and/or 'left'")
-    if args.policy_history_hz <= 0:
-        raise ValueError("--policy-history-hz must be positive")
-    if args.decode_workers <= 0:
-        raise ValueError("--decode-workers must be positive")
-
-    delta_indices = _parse_delta_indices(args.policy_history_delta_indices)
+    settings = config.load()
+    arms = settings.arms
+    history_hz = settings.history_hz
+    delta_indices = tuple(settings.history_delta_indices)
     state_delta_indices = None
-    state_history_hz = args.policy_history_hz if args.policy_state_history_hz is None else args.policy_state_history_hz
-    history_seconds = abs(min(delta_indices)) / args.policy_history_hz
-    if args.policy_state_history_delta_indices is not None:
-        state_delta_indices = _parse_delta_indices(args.policy_state_history_delta_indices)
-        if tuple(sorted(set(state_delta_indices))) != state_delta_indices or state_delta_indices[-1] != 0:
-            raise ValueError("Independent state history offsets must be unique, increasing, and end at zero")
-        if delta_indices.count(0) != 1:
-            raise ValueError("Independent state history requires exactly one current image row")
-        if not np.isfinite(state_history_hz) or state_history_hz <= 0:
-            raise ValueError("Independent state history frequency must be positive and finite")
+    state_history_hz = (
+        history_hz if settings.state_history_hz is None else settings.state_history_hz
+    )
+    history_seconds = abs(min(delta_indices)) / history_hz
+    if settings.state_history_delta_indices is not None:
+        state_delta_indices = tuple(settings.state_history_delta_indices)
         history_seconds = max(history_seconds, abs(min(state_delta_indices)) / state_history_hz)
     history_window_ns = int((history_seconds + 0.1) * 1_000_000_000)
 
     node = dora.Node()
     observation = {}
     _reset_observation(observation, arms)
+    source_time = SourceTime()
     policy_history = deque()
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
-        max_workers=args.decode_workers,
+        max_workers=settings.decode_workers,
         thread_name_prefix="observer-jpeg",
     )
     episode_active = False
@@ -351,7 +328,7 @@ def main():
                 metadata = {
                     "episode_number": episode_number,
                     "timestamp": timestamp,
-                    "history_hz": args.policy_history_hz,
+                    "history_hz": history_hz,
                     "history_delta_indices": ",".join(map(str, delta_indices)),
                 }
                 if episode_attempt_id is not None:
@@ -373,9 +350,11 @@ def main():
                     policy_history,
                     timestamp,
                     delta_indices,
-                    args.policy_history_hz,
+                    history_hz,
                 )
-                metadata["history_timestamps"] = ",".join(map(str, history_timestamps))
+                # Snapshot time of each row, oldest to newest; the last equals
+                # "timestamp".
+                metadata["history_timestamps"] = history_timestamps
                 state_snapshots = None
                 if state_delta_indices is not None:
                     state_snapshots, state_timestamps = _select_history_items(
@@ -384,7 +363,7 @@ def main():
                     metadata.update(
                         state_history_delta_indices=",".join(map(str, state_delta_indices)),
                         state_history_hz=state_history_hz,
-                        state_history_timestamps=",".join(map(str, state_timestamps)),
+                        state_history_timestamps=state_timestamps,
                     )
                 output = _build_output(selected_snapshots, metadata, state_snapshots=state_snapshots)
                 node.send_output(
@@ -443,8 +422,20 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
-            else:
-                observation[event_id] = event
+            elif event_id in ARM_STREAMS:
+                # Source times follow the recorder's rule (see source_time.py),
+                # evaluated for every sample as the recorder does.
+                observation[event_id] = {
+                    "value": event["value"],
+                    "source_timestamp": source_time.joint_state(
+                        event_id, event["metadata"]
+                    ),
+                }
+            elif event_id in CAMERA_ORDER:
+                observation[event_id] = {
+                    "value": event["value"],
+                    "source_timestamp": source_time.camera(event["metadata"]),
+                }
     finally:
         decode_pool.shutdown(wait=True)
 
