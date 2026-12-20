@@ -145,11 +145,11 @@ def test_start_waits_for_current_arms_and_fresh_observations(
     def status(side, value, metadata=None):
         script.add(f"arm_{side}_status", pa.array([value]), metadata)
 
-    script.add("config", selection())
     for side in arms:
         status(side, "started")  # Startup status must not satisfy the next Start.
     for attempt in range(2):
         identity = {"episode_attempt_id": str(attempt)} if identified else {}
+        script.add("config", selection(), identity)
         script.add("command", pa.array(["start"]), identity)
         script.samples(1)
         if identified:
@@ -196,7 +196,9 @@ def test_observation_is_one_row_with_an_image_table_and_a_state_table(monkeypatc
 
     identity = {"episode_attempt_id": "attempt", "episode_number": 4}
     script.add(
-        "config", selection(images=(-FRAME_NS, 0), states=(-2 * FRAME_NS, -FRAME_NS, 0))
+        "config",
+        selection(images=(-FRAME_NS, 0), states=(-2 * FRAME_NS, -FRAME_NS, 0)),
+        {"episode_attempt_id": "attempt"},
     )
     script.add("task_prompt", pa.array(["fold the towel"]), identity)
     script.add("phase_classifier_result", pa.array([{"phase": 2}]))
@@ -302,6 +304,45 @@ def test_history_rows_are_the_snapshots_nearest_to_the_times_asked_for(monkeypat
         1_300,
         1_300,
     ]
+
+
+def test_observations_wait_for_the_config_of_their_own_start(monkeypatch):
+    script = Script()
+
+    def attempt(name):
+        return {"episode_attempt_id": name}
+
+    # The config may come before its Start ...
+    script.add("config", selection(), attempt("a"))
+    script.start(**attempt("a"))
+    script.samples(1)
+    # ... or after it: what was selected for the episode before does not count.
+    script.start(**attempt("b"))
+    script.samples(2)
+    script.add("config", selection(cameras=[]), attempt("b"))
+    script.samples(3)
+    # A task change renames the attempt without a Start; the selection stays.
+    script.add("task_prompt", pa.array(["another task"]), attempt("c"))
+    script.samples(4)
+
+    outputs = script.run(monkeypatch)
+    assert [qpos(value) for value, _ in outputs] == [
+        [[1.0] * 16],
+        [[3.0] * 16],
+        [[4.0] * 16],
+    ]
+    assert [metadata["episode_attempt_id"] for _, metadata in outputs] == [
+        "a",
+        "b",
+        "c",
+    ]
+    # Each episode is built from its own selection: every camera, then none.
+    sent = [
+        observer.CAMERA_ORDER[0]
+        in [field.name for field in value.field("images").type.value_type]
+        for value, _ in outputs
+    ]
+    assert sent == [True, False, False]
 
 
 def test_nothing_is_sent_before_a_config_and_a_new_one_applies_to_the_next_tick(

@@ -266,8 +266,10 @@ def main():
     available = tuple(name for name in CAMERA_ORDER if name in observation)
     source_time = SourceTime()
     policy_history = deque()
-    # What to send, from the `config` input. Nothing is sent before the first.
-    chosen = None
+    # What to send, from the `config` input, and the attempt it was sent for.
+    # Nothing is sent unless that is the attempt the last Start named.
+    chosen = chosen_attempt_id = None
+    started_attempt_id = None
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
         max_workers=settings.decode_workers,
@@ -290,9 +292,13 @@ def main():
             # Main process
             event_id = event["id"]
             if event_id == "tick":
-                if chosen is None or any(v is None for v in observation.values()):
-                    # Without a selection, or while any input isn't ready yet,
-                    # we skip this tick.
+                if (
+                    chosen is None
+                    or chosen_attempt_id != started_attempt_id
+                    or any(v is None for v in observation.values())
+                ):
+                    # Without the selection for this episode, or while any
+                    # input isn't ready yet, we skip this tick.
                     continue
                 if not episode_active or any(
                     status not in READY_STATUSES for status in arm_status.values()
@@ -337,6 +343,7 @@ def main():
             elif event_id == "config":
                 # Takes effect with the next tick; the snapshots already taken stay.
                 chosen = config.selection(event["value"], available)
+                chosen_attempt_id = event["metadata"].get("episode_attempt_id")
 
             elif event_id == "command":
                 command = event["value"][0].as_py()
@@ -347,6 +354,9 @@ def main():
                         event["metadata"].get("episode_number", episode_number)
                     )
                     episode_attempt_id = event["metadata"].get("episode_attempt_id")
+                    # A task change gives the observations another attempt id
+                    # without a Start; the selection stays that of this Start.
+                    started_attempt_id = episode_attempt_id
                     policy_history.clear()
                     _reset_observation(observation, arms)
                 elif command in STOP_COMMANDS:
