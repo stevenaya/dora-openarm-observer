@@ -397,6 +397,10 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
+            elif event_id not in observation:
+                # A sample of an arm this observer is not set up for: its wires
+                # may still be there, its state and wrist camera are not taken.
+                pass
             elif event_id in ("arm_right", "arm_left"):
                 # Source times follow the recorder's rule (see source_time.py),
                 # evaluated for every sample as the recorder does.
