@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import cv2
 import dora
-import json
 import numpy as np
 import pyarrow as pa
 import time
@@ -38,20 +37,22 @@ CAMERA_ORDER = (
     "camera_head_right",
     "camera_ceiling",
 )
-# Arm inputs and the names of their joint-state streams in source_timestamps.
-# Cameras use their input (= image field) names.
-ARM_STREAMS = {"arm_right": "state_right", "arm_left": "state_left"}
+ARMS = ("right", "left")
+# Snapshots are kept this much longer than the oldest row asked for.
+_WINDOW_MARGIN_NS = 100_000_000
 
 
 @dataclass(frozen=True)
-class _ObservationSnapshot:
-    position: np.ndarray
+class _Snapshot:
+    """Everything sampled on one tick."""
+
+    timestamp: int
+    # State field -> its values, right arm first, then left.
+    state: dict[str, pa.Array]
+    # The arms the state is made of, with the number of joints of each.
+    parts: dict[str, int]
     cameras: dict[str, np.ndarray]
-    phase_classifier_result: object
-    phase_classifier_type: pa.DataType | None
-    task_prompt: str | None
-    observation_id: int
-    # Source time (ns) of the sample each stream contributed to this snapshot.
+    # Source time (ns) of the sample each camera and each arm contributed.
     source_timestamps: dict[str, int]
 
 
@@ -70,16 +71,24 @@ def _reset_observation(observation, arms):
     observation["id"] = 0
 
 
-def _qpos(value):
-    """Extract qpos from the canonical length-one OpenArm payload."""
+def _arm_state(value):
+    """Return every field of one arm's state but the CAN counters.
+
+    The state is the canonical length-one OpenArm payload: a struct of lists
+    with at least `qpos: list<float32>`.
+    """
     if not isinstance(value, pa.StructArray) or len(value) != 1:
         raise ValueError("Arm state must be a length-one struct with qpos")
-    if value.type.field("qpos").type != pa.list_(pa.float32()):
+    names = [field.name for field in value.type if field.name != "bus"]
+    if "qpos" not in names or value.type.field("qpos").type != pa.list_(pa.float32()):
         raise ValueError("Arm state qpos must be list<float32>")
-    qpos = value.field("qpos")[0]
-    if not qpos.is_valid:
-        raise ValueError("Arm position qpos cannot be null")
-    return qpos.values
+    state = {}
+    for name in names:
+        item = value.field(name)[0]
+        if not isinstance(item, pa.ListScalar) or not item.is_valid:
+            raise ValueError(f"Arm state {name} must be a list and cannot be null")
+        state[name] = item.values
+    return state
 
 
 def _decode_camera(encoded):
@@ -89,18 +98,13 @@ def _decode_camera(encoded):
     return image
 
 
-def _build_snapshot(
-    observation,
-    phase_classifier_result,
-    task_prompt,
-    decode_pool,
-):
-    """Decode one observation into a history snapshot.
+def _build_snapshot(observation, timestamp, decode_pool):
+    """Decode the latest sample of every input into one snapshot.
 
     observation keys (all values but "id" hold the sample's Arrow "value" and
     its "source_timestamp" in ns):
-      "arm_right"          – pa.StructArray with qpos, len 1
-      "arm_left"           – pa.StructArray with qpos, len 1
+      "arm_right"          – the arm's state struct, len 1
+      "arm_left"           – the arm's state struct, len 1
       "camera_wrist_right" – JPEG-encoded uint8 flat array, 960×600
       "camera_wrist_left"  – JPEG-encoded uint8 flat array, 960×600
       "camera_head_left"   – JPEG-encoded uint8 flat array, 1280×720
@@ -111,13 +115,19 @@ def _build_snapshot(
     JPEG decode is submitted to the persistent executor before results are
     consumed in canonical camera order.
     """
-    position_arrays = []
-    source_timestamps = {}
-    for name, stream in ARM_STREAMS.items():
-        if name in observation:
-            position_arrays.append(_qpos(observation[name]["value"]).to_numpy())
-            source_timestamps[stream] = observation[name]["source_timestamp"]
-    position = np.concatenate(position_arrays).astype(np.float32, copy=False)
+    arms, parts, source_timestamps = {}, {}, {}
+    for side in ARMS:
+        if f"arm_{side}" in observation:
+            sample = observation[f"arm_{side}"]
+            arms[side] = _arm_state(sample["value"])
+            parts[side] = len(arms[side]["qpos"])
+            source_timestamps[side] = sample["source_timestamp"]
+    fields = list(next(iter(arms.values())))
+    if any(list(state) != fields for state in arms.values()):
+        raise ValueError("The arms report different state fields")
+    state = {
+        name: pa.concat_arrays([arms[side][name] for side in arms]) for name in fields
+    }
 
     camera_names = tuple(name for name in CAMERA_ORDER if name in observation)
     for name in camera_names:
@@ -136,162 +146,128 @@ def _build_snapshot(
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         cameras[name] = image
 
-    if phase_classifier_result is None:
-        phase_value = None
-        phase_type = None
-    else:
-        if len(phase_classifier_result) != 1:
-            raise ValueError("Phase classifier result must contain exactly one row")
-        phase_value = phase_classifier_result[0].as_py()
-        phase_type = phase_classifier_result.type
-
-    return _ObservationSnapshot(
-        position=position,
+    return _Snapshot(
+        timestamp=timestamp,
+        state=state,
+        parts=parts,
         cameras=cameras,
-        phase_classifier_result=phase_value,
-        phase_classifier_type=phase_type,
-        task_prompt=task_prompt,
-        observation_id=observation["id"],
         source_timestamps=source_timestamps,
     )
 
 
-def _list_array(rows, numpy_dtype, arrow_type):
-    """Build a dense Arrow list array with one final values buffer."""
-    flattened = [np.asarray(row).reshape(-1) for row in rows]
-    row_size = flattened[0].size
-    if any(row.size != row_size for row in flattened):
-        raise ValueError("History rows must have matching shapes")
-    values = np.ascontiguousarray(np.stack(flattened), dtype=numpy_dtype).reshape(-1)
-    offsets = np.arange(0, values.size + 1, row_size, dtype=np.int32)
-    return pa.ListArray.from_arrays(
-        pa.array(offsets, type=pa.int32()),
-        pa.array(values, type=arrow_type),
-    )
+def _table(rows):
+    """Wrap rows as the single value of a list column."""
+    return pa.ListArray.from_arrays(pa.array([0, len(rows)], type=pa.int32()), rows)
 
 
-def _source_timestamps(snapshots, streams):
-    """Encode per-row source times as a JSON object {stream: [ns, ...]}.
-
-    Dora metadata has no mapping type, hence the JSON string.
-    """
-    return json.dumps(
-        {
-            stream: [snapshot.source_timestamps[stream] for snapshot in snapshots]
+def _times(snapshots, streams):
+    """Per-row source times as one struct of int64 per stream."""
+    return pa.StructArray.from_arrays(
+        [
+            pa.array(
+                [snapshot.source_timestamps[stream] for snapshot in snapshots],
+                type=pa.int64(),
+            )
             for stream in streams
-        },
-        separators=(",", ":"),
+        ],
+        names=list(streams),
     )
 
 
-def _build_output(snapshots, metadata, *, state_snapshots=None):
-    """Construct the final selected history as one Arrow struct array.
+def _images_table(snapshots, cameras):
+    """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
 
-    Rows are ordered oldest to newest; the last row is the current frame.
+    Each camera column is a fixed-shape tensor `[height, width, 3]` uint8, so a
+    reader gets the shape with the data and the bytes without a copy.
     """
-    if not snapshots:
-        raise ValueError("Cannot build output from empty history")
-    streams = tuple(snapshots[-1].source_timestamps)
-    metadata["source_timestamps"] = _source_timestamps(snapshots, streams)
-
-    arrays = [
-        _list_array(
-            [snapshot.position for snapshot in snapshots],
-            np.float32,
-            pa.float32(),
-        )
-    ]
-    names = ["position"]
-
-    camera_names = tuple(name for name in CAMERA_ORDER if name in snapshots[-1].cameras)
-    for name in camera_names:
-        images = [snapshot.cameras[name] for snapshot in snapshots]
-        arrays.append(_list_array(images, np.uint8, pa.uint8()))
+    arrays = [pa.array([snapshot.timestamp for snapshot in snapshots], type=pa.int64())]
+    names = ["timestamp_ns"]
+    for name in cameras:
+        images = np.stack([snapshot.cameras[name] for snapshot in snapshots])
+        arrays.append(pa.FixedShapeTensorArray.from_numpy_ndarray(images))
         names.append(name)
-        metadata[f"{name}.encoding"] = "rgb8"
-        metadata[f"{name}.height"] = images[-1].shape[0]
-        metadata[f"{name}.width"] = images[-1].shape[1]
+    if cameras:
+        arrays.append(_times(snapshots, cameras))
+        names.append("source_timestamp_ns")
+    return _table(pa.StructArray.from_arrays(arrays, names))
 
-    phase_type = next(
-        (
-            snapshot.phase_classifier_type
-            for snapshot in snapshots
-            if snapshot.phase_classifier_type is not None
-        ),
-        None,
-    )
-    phase_values = [snapshot.phase_classifier_result for snapshot in snapshots]
-    arrays.append(
-        pa.nulls(len(snapshots))
-        if phase_type is None
-        else pa.array(phase_values, type=phase_type)
-    )
-    names.append("phase_classifier_result")
-    arrays.append(
-        pa.array([snapshot.task_prompt for snapshot in snapshots], type=pa.string())
-    )
-    names.append("task_prompt")
-    arrays.append(
-        pa.array([snapshot.observation_id for snapshot in snapshots], type=pa.int64())
-    )
-    names.append("id")
-    if state_snapshots is not None:
-        states = [np.asarray(snapshot.position, dtype=np.float32) for snapshot in state_snapshots]
-        dof = snapshots[-1].position.size
-        if not states or any(s.shape != (dof,) or not np.isfinite(s).all() for s in states):
-            raise ValueError("State history must contain finite, matching position vectors")
-        # An optional nested matrix lives only on the current (last) image row.
-        # The position/camera columns keep the image history's row count.
-        values = [None] * len(snapshots)
-        values[-1] = [s.tolist() for s in states]
-        arrays.append(pa.array(values, type=pa.list_(pa.list_(pa.float32()))))
-        names.append("state_history")
-        metadata["state_history_source_timestamps"] = _source_timestamps(
-            state_snapshots,
-            tuple(stream for stream in streams if stream in ARM_STREAMS.values()),
+
+def _states_table(snapshots):
+    """Rows of `{timestamp_ns, state, source_timestamp_ns}`, oldest first.
+
+    `state` has the arm's own fields, each a list with the right arm's values
+    followed by the left arm's.
+    """
+    columns = []
+    fields = list(snapshots[-1].state)
+    for name in fields:
+        values = [snapshot.state[name] for snapshot in snapshots]
+        offsets = np.cumsum([0] + [len(value) for value in values], dtype=np.int32)
+        columns.append(
+            pa.ListArray.from_arrays(pa.array(offsets), pa.concat_arrays(values))
         )
-    return pa.StructArray.from_arrays(arrays, names)
+    return _table(
+        pa.StructArray.from_arrays(
+            [
+                pa.array(
+                    [snapshot.timestamp for snapshot in snapshots], type=pa.int64()
+                ),
+                pa.StructArray.from_arrays(columns, fields),
+                _times(snapshots, tuple(snapshots[-1].parts)),
+            ],
+            ["timestamp_ns", "state", "source_timestamp_ns"],
+        )
+    )
 
 
-def _select_history_items(history, latest_timestamp, delta_indices, history_hz):
-    """Select nearest frames and pad startup history with this episode's first."""
+def _select(history, latest_timestamp, history_dt_ns):
+    """Select the nearest snapshot for every row; startup pads with the episode's first."""
     if not history:
         raise ValueError("Cannot select from empty policy history")
+    return [
+        min(history, key=lambda item: abs(item.timestamp - (latest_timestamp + dt)))
+        for dt in history_dt_ns
+    ]
 
-    selected = []
-    selected_timestamps = []
-    for delta_index in delta_indices:
-        target = latest_timestamp + int(delta_index / history_hz * 1_000_000_000)
-        timestamp, observation = min(
-            history,
-            key=lambda item: abs(item[0] - target),
-        )
-        selected.append(observation)
-        selected_timestamps.append(timestamp)
-    return selected, selected_timestamps
+
+def _build_output(history, chosen, cameras, extra):
+    """Assemble one observation: its single-row value and the metadata that goes with it.
+
+    `extra` holds the fields that exist once per observation (`id`,
+    `task_prompt`, `phase_classifier_result`), each a length-one array.
+    """
+    latest = history[-1]
+    images = _select(history, latest.timestamp, chosen.image_history_dt_ns)
+    states = _select(history, latest.timestamp, chosen.state_history_dt_ns)
+    value = pa.StructArray.from_arrays(
+        [*extra.values(), _images_table(images, cameras), _states_table(states)],
+        [*extra, "images", "states"],
+    )
+    metadata = {
+        "timestamp": latest.timestamp,
+        "state_parts": list(latest.parts),
+        "state_part_sizes": list(latest.parts.values()),
+        "image_history_dt_ns": list(chosen.image_history_dt_ns),
+        "state_history_dt_ns": list(chosen.state_history_dt_ns),
+    }
+    for name in cameras:
+        metadata[f"{name}.encoding"] = "rgb8"
+    return value, metadata
 
 
 def main():
     """Collect the last observation."""
     settings = config.load()
     arms = settings.arms
-    history_hz = settings.history_hz
-    delta_indices = tuple(settings.history_delta_indices)
-    state_delta_indices = None
-    state_history_hz = (
-        history_hz if settings.state_history_hz is None else settings.state_history_hz
-    )
-    history_seconds = abs(min(delta_indices)) / history_hz
-    if settings.state_history_delta_indices is not None:
-        state_delta_indices = tuple(settings.state_history_delta_indices)
-        history_seconds = max(history_seconds, abs(min(state_delta_indices)) / state_history_hz)
-    history_window_ns = int((history_seconds + 0.1) * 1_000_000_000)
 
     node = dora.Node()
     observation = {}
     _reset_observation(observation, arms)
+    available = tuple(name for name in CAMERA_ORDER if name in observation)
     source_time = SourceTime()
     policy_history = deque()
+    # What to send, from the `config` input. Nothing is sent before the first.
+    chosen = None
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
         max_workers=settings.decode_workers,
@@ -314,8 +290,9 @@ def main():
             # Main process
             event_id = event["id"]
             if event_id == "tick":
-                if any(v is None for v in observation.values()):
-                    # If any observation isn't ready yet, we skip this tick.
+                if chosen is None or any(v is None for v in observation.values()):
+                    # Without a selection, or while any input isn't ready yet,
+                    # we skip this tick.
                     continue
                 if not episode_active or any(
                     status not in READY_STATUSES for status in arm_status.values()
@@ -324,54 +301,42 @@ def main():
                     _reset_observation(observation, arms)
                     continue
 
+                # The observation's time: taken before decoding, so that what
+                # follows counts as delay after it.
                 timestamp = time.time_ns()
-                metadata = {
-                    "episode_number": episode_number,
-                    "timestamp": timestamp,
-                    "history_hz": history_hz,
-                    "history_delta_indices": ",".join(map(str, delta_indices)),
-                }
-                if episode_attempt_id is not None:
-                    metadata["episode_attempt_id"] = episode_attempt_id
-                snapshot = _build_snapshot(
-                    observation,
-                    last_phase_classifier_result,
-                    last_task_prompt,
-                    decode_pool,
+                policy_history.append(
+                    _build_snapshot(observation, timestamp, decode_pool)
                 )
-                policy_history.append((timestamp, snapshot))
-                while (
-                    policy_history
-                    and policy_history[0][0] < timestamp - history_window_ns
-                ):
+                oldest = timestamp - chosen.window_ns - _WINDOW_MARGIN_NS
+                while policy_history[0].timestamp < oldest:
                     policy_history.popleft()
 
-                selected_snapshots, history_timestamps = _select_history_items(
+                phase = last_phase_classifier_result
+                if phase is not None and len(phase) != 1:
+                    raise ValueError(
+                        "Phase classifier result must contain exactly one row"
+                    )
+                output, metadata = _build_output(
                     policy_history,
-                    timestamp,
-                    delta_indices,
-                    history_hz,
+                    chosen,
+                    available if chosen.cameras is None else tuple(chosen.cameras),
+                    {
+                        "id": pa.array([observation["id"]], type=pa.int64()),
+                        "task_prompt": pa.array([last_task_prompt], type=pa.string()),
+                        "phase_classifier_result": (
+                            pa.nulls(1) if phase is None else phase
+                        ),
+                    },
                 )
-                # Snapshot time of each row, oldest to newest; the last equals
-                # "timestamp".
-                metadata["history_timestamps"] = history_timestamps
-                state_snapshots = None
-                if state_delta_indices is not None:
-                    state_snapshots, state_timestamps = _select_history_items(
-                        policy_history, timestamp, state_delta_indices, state_history_hz,
-                    )
-                    metadata.update(
-                        state_history_delta_indices=",".join(map(str, state_delta_indices)),
-                        state_history_hz=state_history_hz,
-                        state_history_timestamps=state_timestamps,
-                    )
-                output = _build_output(selected_snapshots, metadata, state_snapshots=state_snapshots)
-                node.send_output(
-                    "observation",
-                    output,
-                    metadata,
-                )
+                metadata["episode_number"] = episode_number
+                if episode_attempt_id is not None:
+                    metadata["episode_attempt_id"] = episode_attempt_id
+                node.send_output("observation", output, metadata)
                 observation["id"] += 1
+
+            elif event_id == "config":
+                # Takes effect with the next tick; the snapshots already taken stay.
+                chosen = config.selection(event["value"], available)
 
             elif event_id == "command":
                 command = event["value"][0].as_py()
@@ -422,7 +387,7 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
-            elif event_id in ARM_STREAMS:
+            elif event_id in ("arm_right", "arm_left"):
                 # Source times follow the recorder's rule (see source_time.py),
                 # evaluated for every sample as the recorder does.
                 observation[event_id] = {
