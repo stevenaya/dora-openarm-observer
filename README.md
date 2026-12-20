@@ -37,9 +37,9 @@ model reads, so the policy node says it, with the `config` input.
 
 ## The `config` input
 
-A length-one Arrow struct array; the policy node sends it when the model is
-ready. It is always the complete selection: a later message replaces the
-earlier one.
+A length-one Arrow struct array; the policy node sends it at every Start, with
+that Start's `episode_attempt_id` in the metadata. It is always the complete
+selection: a later message replaces the earlier one.
 
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
@@ -52,7 +52,11 @@ to newest, the last row is the current sample**. The message is checked like a
 startup setting: an unknown field, a wrong type, a history that breaks the rule
 or a camera this observer does not have stops the node.
 
-- No observation is sent before the first `config`.
+- Observations are sent only while the `config` held is the one for the last
+  Start: its `episode_attempt_id` equals that command's. Which of the two
+  arrives first does not matter, and no observation of an episode is built
+  from the selection of the one before. A task change without a Start keeps
+  the selection.
 - A later `config` takes effect with the next tick. The snapshots already taken
   are kept, so a longer history is filled from them as far as they reach.
 - Every camera is decoded and kept on every tick; `cameras` only selects what
