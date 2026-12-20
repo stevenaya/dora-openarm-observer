@@ -26,7 +26,7 @@ the node at startup with an error that names `OBSERVER` and the key.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `decode_workers` | int | `4` | Persistent JPEG decode threads |
-| `arms` | list of `"right"` / `"left"` | `["right", "left"]` | Arms to wait for |
+| `arms` | list of `"right"` / `"left"` | `["right", "left"]` | The arms observed: output waits for these, and only their state and wrist cameras are taken |
 
 ```sh
 export OBSERVER='{"decode_workers": 6}'

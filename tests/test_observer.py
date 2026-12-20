@@ -183,6 +183,24 @@ def test_start_waits_for_current_arms_and_fresh_observations(
         assert metadata["state_part_sizes"] == [8] * len(arms)
 
 
+def test_an_arm_that_is_not_configured_is_not_observed(monkeypatch):
+    """Its wires may still be there; its state and wrist camera stay out."""
+    script = Script(("right",))
+    identity = {"episode_attempt_id": "attempt"}
+    script.add("config", selection(), identity)
+    script.start(**identity)
+    for value in (1, 2):
+        script.add("arm_left", arm(float(value)), {"timestamp": value})
+        script.add("camera_wrist_left", camera(value), {"timestamp": value})
+        script.samples(value)
+    outputs = script.run(monkeypatch)
+    assert len(outputs) == 2
+    for index, (value, metadata) in enumerate(outputs):
+        assert qpos(value) == [[index + 1] * 8]
+        assert metadata["state_parts"] == ["right"]
+        assert "camera_wrist_left" not in rows(value, "images")[0]
+
+
 def test_observation_is_one_row_with_an_image_table_and_a_state_table(monkeypatch):
     script = Script()
     day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
