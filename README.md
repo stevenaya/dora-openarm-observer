@@ -5,11 +5,11 @@ A [Dora](https://dora-rs.ai/) node that collects the last observation for OpenAr
 ## Usage
 
 Connect `arm_right` / `arm_left` to the arm's `state` output: a length-one
-Arrow struct containing `qpos: list<float32>`. Additional state fields are
-ignored; flat position arrays are not accepted. Camera inputs contain JPEG
-bytes, decoded in parallel and emitted as flattened RGB lists.
+Arrow struct of lists with at least `qpos: list<float32>`. Flat position arrays
+are not accepted. Camera inputs contain JPEG bytes, decoded in parallel.
 
-Connect `command` and each configured `arm_<side>_status` as well as `tick`.
+Connect `command` and each configured `arm_<side>_status` as well as `tick`,
+and `config` to the policy node's `observer_config` output.
 After `start`, output waits for all configured arms to report `started` or
 `aligned` for the current attempt (when `episode_attempt_id` is supplied),
 then waits for fresh arm and camera samples. `stop`, `intervene`, and `quit`
@@ -17,63 +17,97 @@ pause output and clear history. Startup samples are not reused.
 
 ## Settings
 
-All settings come from one environment variable, `OBSERVER`, holding a JSON
-object. There are no command-line flags and no per-setting environment
+The startup settings come from one environment variable, `OBSERVER`, holding a
+JSON object. There are no command-line flags and no per-setting environment
 variables. Unset or empty means all defaults. An unknown key, a wrong type
-(values are not converted: `"30"` is not a number) or an invalid value stops
+(values are not converted: `"4"` is not a number) or an invalid value stops
 the node at startup with an error that names `OBSERVER` and the key.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `history_delta_indices` | list of int | `[0]` | Image history rows as frame offsets |
-| `history_hz` | number | `30.0` | Frequency that converts offsets to time |
-| `state_history_delta_indices` | list of int or null | `null` | Independent joint-state history; null uses the image rows |
-| `state_history_hz` | number or null | `null` | State history frequency; null uses `history_hz` |
 | `decode_workers` | int | `4` | Persistent JPEG decode threads |
 | `arms` | list of `"right"` / `"left"` | `["right", "left"]` | Arms to wait for |
 
 ```sh
-export OBSERVER='{"history_delta_indices": [-24, -18, -12, -6, 0], "history_hz": 30.0}'
+export OBSERVER='{"decode_workers": 6}'
 ```
 
-## Observation History
+What an observation holds is not a startup setting. It follows from what the
+model reads, so the policy node says it, with the `config` input.
 
-By default, `observation` contains one current row. With
-`"history_delta_indices": [-32, 0]` it contains the nearest available snapshot
-about 32 frames earlier, followed by the current snapshot.
+## The `config` input
 
-Row order is fixed: **oldest to newest, the last row is the current frame**.
-Each offset list must therefore be strictly increasing and end with `0`; other
-lists are rejected at startup. Missing startup history uses the earliest
-snapshot from the current episode, so padded rows can repeat IDs and times.
-Position-only consumers use the output `position` field (right arm, then left).
+A length-one Arrow struct array; the policy node sends it when the model is
+ready. It is always the complete selection: a later message replaces the
+earlier one.
 
-### Metadata of `observation`
+| Field | Arrow type | Meaning |
+| --- | --- | --- |
+| `cameras` | list<string>, nullable | The cameras to send. `null`: all of them. `[]`: none. |
+| `image_history_dt_ns` | list<int64> | When each image row is taken, in nanoseconds relative to the observation |
+| `state_history_dt_ns` | list<int64> | The same for the state rows |
+
+Each history list is strictly increasing and ends with `0`: rows run **oldest
+to newest, the last row is the current sample**. The message is checked like a
+startup setting: an unknown field, a wrong type, a history that breaks the rule
+or a camera this observer does not have stops the node.
+
+- No observation is sent before the first `config`.
+- A later `config` takes effect with the next tick. The snapshots already taken
+  are kept, so a longer history is filled from them as far as they reach.
+- Every camera is decoded and kept on every tick; `cameras` only selects what
+  is sent. Images are sent as the cameras deliver them, never resized.
+
+## The `observation` output
+
+**Value.** One row with what exists once per observation and two tables:
+
+| Field | Arrow type | Meaning |
+| --- | --- | --- |
+| `id` | int64 | Counts the observations of an episode from 0 |
+| `task_prompt` | string | The latest `task_prompt` input; null before the first |
+| `phase_classifier_result` | as received | The latest `phase_classifier_result` input; null before the first |
+| `images` | list<struct> | One row per `image_history_dt_ns` entry |
+| `states` | list<struct> | One row per `state_history_dt_ns` entry |
+
+Rows of `images`:
+
+| Field | Arrow type | Meaning |
+| --- | --- | --- |
+| `timestamp_ns` | int64 | Observer clock time of the snapshot the row comes from |
+| `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image; one column per camera sent. The shape is part of the type and the pixels are read without a copy. |
+| `source_timestamp_ns` | struct of int64, one per camera | Source time of each image; absent when no camera is sent |
+
+Rows of `states`:
+
+| Field | Arrow type | Meaning |
+| --- | --- | --- |
+| `timestamp_ns` | int64 | Observer clock time of the snapshot the row comes from |
+| `state` | struct of lists | Every field of the arm's state but `bus`, with the arm's own names and types (`qpos`, `qvel`, `qtorque`, `tmos`, `trotor`, `motor_status`): the right arm's values followed by the left arm's |
+| `source_timestamp_ns` | struct of int64, one per arm (`right`, `left`) | Source time of each arm's sample |
+
+For each row the observer takes the snapshot nearest to `timestamp + dt`.
+Missing startup history uses the earliest snapshot of the current episode, so
+padded rows repeat.
+
+The tensor columns need pyarrow 12 or newer on both ends. Dora keeps the tensor
+type because the columns are nested in the `images` struct.
+
+**Metadata.**
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `timestamp` | int (ns) | When the observer assembled this observation |
-| `history_timestamps` | list of int (ns) | Snapshot time of each row, oldest to newest; the last equals `timestamp` |
-| `source_timestamps` | str (JSON) | `{stream: [ns, ...]}`: source time of the sample used for each row |
-| `history_hz` | float | The setting |
-| `history_delta_indices` | str | The setting, comma-separated (`"-6,0"`) |
+| `timestamp` | int (ns) | The observation's time: the observer clock when it began handling the tick, before decoding. Equals the last row's `timestamp_ns` in both tables. |
 | `episode_number` | int | From the Start command / task prompt |
 | `episode_attempt_id` | str | Only when the UI supplied one |
-| `<camera>.encoding` / `.height` / `.width` | str / int / int | Per camera field; encoding is `rgb8` |
-| `state_history_timestamps` | list of int (ns) | Only with an independent state history: snapshot time of each state row |
-| `state_history_source_timestamps` | str (JSON) | Only with an independent state history: as `source_timestamps`, for the state rows |
-| `state_history_delta_indices` | str | Only with an independent state history, comma-separated |
-| `state_history_hz` | float | Only with an independent state history |
+| `<camera>.encoding` | str | `rgb8`, for each camera sent |
+| `state_parts` | list of str | The arms the state lists are made of, in order: `["right", "left"]` |
+| `state_part_sizes` | list of int | The number of joint values of each part, measured from `qpos`: `[8, 8]` |
+| `image_history_dt_ns` | list of int | The selection in force, echoed |
+| `state_history_dt_ns` | list of int | The selection in force, echoed |
 
 Snapshot times are observer clock times in Unix nanoseconds. Source times say
-when each sample was produced. `source_timestamps` is a JSON string because
-Dora metadata has no mapping type; it has one list per stream that contributes
-to a row, one entry per row:
-
-- `state_right`, `state_left`: the arm joint state (`arm_right` / `arm_left` inputs);
-- the camera field names, e.g. `camera_wrist_right`, `camera_ceiling`.
-
-`state_history_source_timestamps` only has the `state_*` streams.
+when each sample was produced.
 
 The source time is computed by `source_time.py`, which is byte-identical in
 `dora-openarm-dataset-recorder`: a camera frame uses the message `timestamp`;
@@ -84,23 +118,7 @@ converted to nanoseconds, rounding up. When observer and recorder are wired to
 the same outputs, a source time equals the timestamp (and camera file name)
 the recorder stores for that sample.
 
-### Independent State History
-
-An optional state history can use a different set of offsets from the image rows:
-
-```sh
-export OBSERVER='{"history_delta_indices": [-24, -18, -12, -6, 0], "state_history_delta_indices": [-6, -5, -4, -3, -2, -1, 0], "state_history_hz": 30.0}'
-```
-
-The example still emits **five image rows** with the same five `position`
-rows. An optional `state_history: list<list<float32>>` field holds the independent
-seven-by-DOF matrix only on the last (current) image row; its other rows are null.
-No extra history images are serialized. All times use the same snapshot clock
-as image history. The shared snapshot buffer covers the longer of the two
-requested time windows, and both histories clear on episode lifecycle changes.
-Missing startup state samples repeat the current episode's earliest snapshot.
-Consumers that need dense state history must read the explicit field instead of
-assuming the sparse `position` rows have changed meaning.
+## Ending
 
 The `command` input accepts `quit` to end the observer and close its observation
 output, including while waiting for Start or arm readiness. Dora `STOP` also ends

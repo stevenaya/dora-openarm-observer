@@ -18,6 +18,7 @@
 
 import json
 
+import pyarrow as pa
 import pytest
 
 from dora_openarm_observer import config
@@ -30,10 +31,6 @@ def load(settings):
 @pytest.mark.parametrize("environ", [{}, {"OBSERVER": ""}, {"OBSERVER": "{}"}])
 def test_defaults(environ):
     assert config.load(environ).model_dump() == {
-        "history_delta_indices": [0],
-        "history_hz": 30.0,
-        "state_history_delta_indices": None,
-        "state_history_hz": None,
         "decode_workers": 4,
         "arms": ["right", "left"],
     }
@@ -45,41 +42,23 @@ def test_reads_the_process_environment(monkeypatch):
 
 
 def test_all_keys():
-    settings = load(
-        {
-            "history_delta_indices": [-24, -18, -12, -6, 0],
-            "history_hz": 30,
-            "state_history_delta_indices": [-2, -1, 0],
-            "state_history_hz": 15.0,
-            "decode_workers": 8,
-            "arms": ["left"],
-        }
-    )
-    assert settings.history_delta_indices == [-24, -18, -12, -6, 0]
-    assert settings.history_hz == 30.0 and isinstance(settings.history_hz, float)
-    assert settings.state_history_delta_indices == [-2, -1, 0]
-    assert settings.state_history_hz == 15.0
+    settings = load({"decode_workers": 8, "arms": ["left"]})
     assert settings.decode_workers == 8
     assert settings.arms == ["left"]
 
 
-def test_unknown_key_names_the_variable_and_key():
+@pytest.mark.parametrize("key", ["policy_history_hz", "history_delta_indices"])
+def test_unknown_key_names_the_variable_and_key(key):
+    # What an observation holds is not a startup setting: the `config` input says it.
     with pytest.raises(config.ConfigError) as error:
-        load({"policy_history_hz": 30.0})
+        load({key: [0]})
     assert "OBSERVER" in str(error.value)
-    assert "policy_history_hz: unknown key" in str(error.value)
+    assert f"{key}: unknown key" in str(error.value)
 
 
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("history_delta_indices", "-6,0"),
-        ("history_delta_indices", [-0.5, 0]),
-        ("history_delta_indices", ["-6", "0"]),
-        ("history_hz", "30"),
-        ("history_hz", None),
-        ("state_history_delta_indices", "-1,0"),
-        ("state_history_hz", "30"),
         ("decode_workers", 2.0),
         ("decode_workers", "4"),
         ("decode_workers", True),
@@ -95,17 +74,6 @@ def test_bad_type(key, value):
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
-        ("history_delta_indices", [], "must end with 0"),
-        ("history_delta_indices", [-6], "must end with 0"),
-        ("history_delta_indices", [0, -6], "must end with 0"),
-        ("history_delta_indices", [0, 1], "must end with 0"),
-        ("history_delta_indices", [-6, -6, 0], "strictly increasing"),
-        ("history_delta_indices", [-6, -12, 0], "strictly increasing"),
-        ("state_history_delta_indices", [-1], "must end with 0"),
-        ("state_history_delta_indices", [-1, -2, 0], "strictly increasing"),
-        ("history_hz", 0, "greater than 0"),
-        ("history_hz", -1.0, "greater than 0"),
-        ("state_history_hz", 0, "greater than 0"),
         ("decode_workers", 0, "greater than 0"),
         ("arms", [], "once each"),
         ("arms", ["right", "right"], "once each"),
@@ -123,6 +91,47 @@ def test_not_a_json_object(raw):
         config.load({"OBSERVER": raw})
 
 
-def test_non_finite_frequency_is_rejected():
-    with pytest.raises(config.ConfigError, match="history_hz"):
-        config.load({"OBSERVER": '{"history_hz": NaN}'})
+CAMERAS = ("camera_head_left", "camera_ceiling")
+
+
+def message(**changes):
+    return pa.array(
+        [
+            {
+                "cameras": None,
+                "image_history_dt_ns": [-33_333_333, 0],
+                "state_history_dt_ns": [0],
+                **changes,
+            }
+        ]
+    )
+
+
+def test_config_message_selects_cameras_and_history():
+    chosen = config.selection(message(), CAMERAS)
+    assert chosen.cameras is None  # all of them
+    assert chosen.image_history_dt_ns == [-33_333_333, 0]
+    assert chosen.window_ns == 33_333_333
+    assert config.selection(message(cameras=[]), CAMERAS).cameras == []
+    chosen = config.selection(
+        message(cameras=["camera_ceiling"], state_history_dt_ns=[-500, -100, 0]),
+        CAMERAS,
+    )
+    assert chosen.cameras == ["camera_ceiling"] and chosen.window_ns == 33_333_333
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"image_history_dt_ns": []}, "must end with 0"),
+        ({"image_history_dt_ns": [0, 5]}, "must end with 0"),
+        ({"state_history_dt_ns": [-5, -5, 0]}, "strictly increasing"),
+        ({"state_history_dt_ns": [-0.5, 0]}, "state_history_dt_ns"),
+        ({"cameras": ["camera_ceiling", "camera_ceiling"]}, "once"),
+        ({"cameras": ["camera_floor"]}, "camera_floor"),
+        ({"history_hz": 30.0}, "history_hz: unknown key"),
+    ],
+)
+def test_config_message_is_checked_like_a_setting(changes, match):
+    with pytest.raises(config.ConfigError, match=match):
+        config.selection(message(**changes), CAMERAS)
