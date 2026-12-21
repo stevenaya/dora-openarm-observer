@@ -397,10 +397,40 @@ def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monke
     assert [
         row["source_timestamp_ns"]["right"] for row in rows(second, "states")
     ] == times[:2]
-    for name in ("camera_head_left", "camera_wrist_right", "camera_ceiling"):
+    for name in ("camera_head_left", "camera_wrist_right"):
         assert source_times(fourth, name) == times
+    # Sent as the head camera's fourth frame came: by then every camera sent had a
+    # frame newer than the last observation, the ceiling its third.
+    assert source_times(fourth, "camera_ceiling") == times[:3] + [times[2]]
     ceiling = fourth.field("images").values.field("camera_ceiling").to_numpy_ndarray()
     assert ceiling.shape == (4, 2, 3, 3)  # as captured again
+
+
+def test_new_frames_of_every_camera_bring_an_observation_out_at_once(monkeypatch):
+    """Without waiting for the tick; a tick sends only when the frames have not."""
+    script = Script()
+    script.add(
+        "config", selection(cameras=["camera_ceiling", "camera_head_left"]), ATTEMPT
+    )
+    script.start()
+
+    def frames(*cameras, at):
+        for side in script.arms:
+            script.add(f"arm_{side}", arm(float(at)), {"timestamp": at})
+        for name in cameras:
+            script.add(name, camera(at), {"timestamp": at})
+
+    frames("camera_ceiling", "camera_head_left", at=1)  # both new: sent now
+    script.add("tick")  # nothing more
+    frames("camera_ceiling", at=2)  # the head camera brings none
+    script.add("tick")  # so the tick sends
+    frames("camera_ceiling", "camera_head_left", at=3)  # both new again
+    outputs = script.run(monkeypatch)
+
+    assert [
+        (source_times(value, "camera_ceiling"), source_times(value, "camera_head_left"))
+        for value, _ in outputs
+    ] == [([1], [1]), ([2], [1]), ([3], [3])]
 
 
 def test_a_camera_without_new_frames_is_reported_once(monkeypatch, capsys):

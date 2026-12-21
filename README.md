@@ -16,6 +16,11 @@ and of the cameras sent. `stop`, `intervene`, and `quit` pause output and clear 
 Startup samples are not reused. A `start` without `episode_attempt_id` in its
 metadata stops the node.
 
+An observation is sent as soon as every camera sent has a frame that came after
+the last observation, so it shows the newest frames without waiting for a tick.
+The tick sends one when no new frames have since the tick before: when a
+camera brings none, or when no camera is sent.
+
 ## Settings
 
 The startup settings come from one environment variable, `OBSERVER`, holding a
@@ -54,7 +59,7 @@ list<int64>, size: list<int64>, interpolation: string}`. Every frame of that
 camera must be `source` pixels (width, height); a frame of another size stops
 the node. `crop` (x0, y0, x1, y1 in source pixels) is cut out and resized to
 `size` (width, height) with OpenCV's `INTER_AREA` (`"area"`) or `INTER_LINEAR`
-(`"linear"`), in the decode threads, once per tick. The camera must be one that
+(`"linear"`), in the decode threads, once per frame. The camera must be one that
 is sent. The policy node takes these entries from the model card unchanged.
 
 Each history list is strictly increasing and ends with `0`: rows run **oldest
@@ -111,7 +116,7 @@ oldest row asked for (plus 100 ms). For each row, every camera sent and every
 arm shows its sample whose source time is nearest to the row's time; rows from
 before the history began show the input's first sample. A frame of a camera
 sent is decoded, cut and resized in the decode threads as soon as it comes,
-so a tick mostly finds its frames ready; it is kept for every row that shows
+so an observation mostly finds its frames ready; it is kept for every row that shows
 it, so each frame is decoded once. The observer's clock and the source
 times must be the same clock: the nodes run on one machine.
 
@@ -122,7 +127,7 @@ type because the columns are nested in the `images` struct.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `timestamp` | int (ns) | The observation's time: the observer clock when it began handling the tick, before decoding. Equals the last row's `timestamp_ns` in both tables. |
+| `timestamp` | int (ns) | The observation's time: the observer clock when it began building it (on the last new frame, or on the tick), before decoding. Equals the last row's `timestamp_ns` in both tables. |
 | `episode_number` | int | From the Start command / task prompt |
 | `episode_attempt_id` | str | From the Start command; a task change without a Start replaces it |
 | `<camera>.encoding` | str | `rgb8`, for each camera sent |
