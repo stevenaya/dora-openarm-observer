@@ -72,7 +72,7 @@ def test_the_config_message_is_read_and_a_bad_one_refused():
     chosen = config.selection(message(), CAMERAS)
     assert chosen.cameras is None  # all of them
     assert chosen.image_history_dt_ns == [-33_333_333, 0]
-    # Snapshots are kept as far back as the older of the two histories reaches.
+    # Samples are kept as far back as the older of the two histories reaches.
     chosen = config.selection(message(state_history_dt_ns=[-500_000_000, 0]), CAMERAS)
     assert chosen.window_ns == 500_000_000
     chosen = config.selection(message(resize=[HEAD]), CAMERAS)

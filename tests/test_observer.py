@@ -81,9 +81,9 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
             script.add(name, camera(index), {"timestamp": frame_time(index, number)})
         script.add("tick")
 
-    # The observer ticks 5 ms after the frames of each round.
-    ticks = [ns(index) + 5_000_000 for index in range(3)]
-    outputs = script.run(monkeypatch, ticks)
+    # Each observation is taken 5 ms after the frames of its round.
+    times = [ns(index) + 5_000_000 for index in range(3)]
+    outputs = script.run(monkeypatch, times)
     value, metadata = outputs[-1]
 
     # One row; what exists once per observation is a plain field of it.
@@ -107,7 +107,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         "source_timestamp_ns",
     ]
     # A row's time is the one it asks for; each camera shows its nearest frame.
-    assert images.field("timestamp_ns").to_pylist() == [ticks[2] - FRAME_NS, ticks[2]]
+    assert images.field("timestamp_ns").to_pylist() == [times[2] - FRAME_NS, times[2]]
     for number, name in enumerate(observer.CAMERA_ORDER):
         column = images.field(name)
         assert column.type == pa.fixed_shape_tensor(pa.uint8(), [2, 3, 3])
@@ -123,9 +123,9 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
     # the right arm's values followed by the left arm's.
     states = rows(value, "states")
     assert [row["timestamp_ns"] for row in states] == [
-        ticks[2] - 2 * FRAME_NS,
-        ticks[2] - FRAME_NS,
-        ticks[2],
+        times[2] - 2 * FRAME_NS,
+        times[2] - FRAME_NS,
+        times[2],
     ]
     assert [row["source_timestamp_ns"] for row in states] == [
         {"right": ns(index) + 1, "left": ns(index) + 2} for index in range(3)
@@ -137,7 +137,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         "motor_status": ["OK"] * 16,
     }
     assert metadata == {
-        "timestamp": ticks[2],
+        "timestamp": times[2],
         "episode_number": 4,
         "episode_attempt_id": "attempt",
         "state_parts": ["right", "left"],
@@ -149,9 +149,9 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
     # The rows of the first observation before the episode began show its first samples.
     first = rows(outputs[0][0], "states")
     assert [row["timestamp_ns"] for row in first] == [
-        ticks[0] - 2 * FRAME_NS,
-        ticks[0] - FRAME_NS,
-        ticks[0],
+        times[0] - 2 * FRAME_NS,
+        times[0] - FRAME_NS,
+        times[0],
     ]
     assert [row["source_timestamp_ns"]["right"] for row in first] == [ns(0) + 1] * 3
 
@@ -161,7 +161,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
     script.start()
     for time in (1_000, 1_100, 1_200, 1_300):
         script.samples(time)
-    value = script.run(monkeypatch, ticks=[1_000, 1_100, 1_200, 1_300])[-1][0]
+    value = script.run(monkeypatch, times=[1_000, 1_100, 1_200, 1_300])[-1][0]
     assert source_times(value, "camera_ceiling") == [1_200, 1_300]
     # 1040 lies nearest to 1000; 1260 nearest to 1300, the current sample.
     assert [row["timestamp_ns"] for row in rows(value, "states")] == [
@@ -386,7 +386,7 @@ def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monke
     # ... and then again, as captured.
     config(["camera_head_left", "camera_wrist_right", "camera_ceiling"])
     script.samples(times[3])
-    outputs = script.run(monkeypatch, ticks=times)
+    outputs = script.run(monkeypatch, times=times)
 
     second, fourth = outputs[1][0], outputs[3][0]
     first_two = [times[0]] * 3 + [times[1]]
@@ -476,7 +476,7 @@ def test_no_camera_sent_leaves_the_image_rows_with_their_times(monkeypatch):
     script.start()
     script.arms_only(1)
     script.arms_only(2)
-    value, metadata = script.run(monkeypatch, ticks=[FRAME_NS, 2 * FRAME_NS])[-1]
+    value, metadata = script.run(monkeypatch, times=[FRAME_NS, 2 * FRAME_NS])[-1]
     assert value.field("images").values.type.names == ["timestamp_ns"]
     assert [row["timestamp_ns"] for row in rows(value, "images")] == [
         FRAME_NS,
