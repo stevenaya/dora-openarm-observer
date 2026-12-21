@@ -477,15 +477,30 @@ def main():
             "task_prompt": pa.array([episode_prompt()], type=pa.string()),
         }
         if extra_types:
-            # This episode's value of each extra, null until it has one.
-            fields["extras"] = pa.StructArray.from_arrays(
+            # This episode's value of each extra and when it was sent, null
+            # until it has one.
+            current = {
+                name: extras[name]
+                if name in extras and counts(extras[name][1])
+                else None
+                for name in extra_types
+            }
+            values = pa.StructArray.from_arrays(
                 [
-                    extras[name][0]
-                    if name in extras and counts(extras[name][1])
-                    else pa.nulls(1, type=kind)
-                    for name, kind in extra_types.items()
+                    pa.nulls(1, type=extra_types[name]) if item is None else item[0]
+                    for name, item in current.items()
                 ],
-                list(extra_types),
+                list(current),
+            )
+            sent = pa.StructArray.from_arrays(
+                [
+                    pa.array([None if item is None else item[1]], type=pa.int64())
+                    for item in current.values()
+                ],
+                list(current),
+            )
+            fields["extras"] = pa.StructArray.from_arrays(
+                [values, sent], ["values", "source_timestamp_ns"]
             )
         output, metadata = _build_output(
             buffers,

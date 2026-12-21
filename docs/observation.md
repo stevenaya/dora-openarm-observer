@@ -68,10 +68,13 @@ they came.
 ### 1.3 `arm_right_status`, `arm_left_status` inputs
 
 The first element of the value is the status as a string. `started` and
-`aligned` mean the arm is ready. The arm answers a Start with that command's
-metadata. An arm's change from not ready to ready counts for an episode only
-when its `episode_attempt_id` is the Start's and it was sent at or after the
-Start (section 3); other statuses are applied whatever their metadata.
+`aligned` mean the arm is ready. The arm answers a Start with a copy of that
+command's metadata, the Start's `timestamp` included, so the answer appears
+sent at the Start's time. An arm's change from not ready to ready therefore
+counts for an episode when its `episode_attempt_id` is the Start's, a new one
+for every Start, also when it arrives before the Start; the arm is ready from
+when its answer was received (section 3). Other statuses are applied whatever
+their metadata.
 
 For inference the arm node runs without its align mode (`--no-align`), and its
 answer to a Start is `started`. `aligned` comes only in align mode, used for the
@@ -129,8 +132,10 @@ observer's own inputs, nor start with `arm_` or `camera_`. A declared extra that
 is not wired is reported at startup and stays null.
 
 Observations are not held back for extras. Each one shows its newest value sent
-at or after the episode's Start, or null of its type: the field always has the
-same type, whatever has come.
+at or after the episode's Start, or null of its type. The field holds two
+structs with a field per extra: `values`, and `source_timestamp_ns`, when each
+value was sent (Dora's `timestamp`) or null, like the source times of the two
+tables. It always has the same type, whatever has come.
 
 ### 1.7 `config` input
 
@@ -190,7 +195,7 @@ and two tables.
 | --- | --- | --- |
 | `id` | int64 | Counts the observations of an episode from 0. |
 | `task_prompt` | string | The episode's task prompt (1.5); null when `task_prompt` is not wired. |
-| `extras` | struct | Only when extras are declared: one field per extra, in the declared order, with the episode's value or null (1.6). |
+| `extras` | struct | Only when extras are declared: `values`, one field per extra in the declared order with the episode's value or null; `source_timestamp_ns`, one int64 per extra: when each value was sent, or null (1.6). |
 | `images` | list<struct> | One row per `image_history_dt_ns` entry, oldest first. |
 | `states` | list<struct> | One row per `state_history_dt_ns` entry, oldest first. |
 
@@ -230,7 +235,8 @@ type because the columns are nested in the `images` struct.
 value: [{
   "id":          42,
   "task_prompt": "pick up the cup",
-  "extras":      {"phase": 2, "grip": null},  // with extras declared; grip has not come yet
+  "extras":      {"values":              {"phase": 2, "grip": null},   // grip has not come yet
+                  "source_timestamp_ns": {"phase": 1700000000150000000, "grip": null}},
   "images": [{"timestamp_ns": 1700000000135000000, "camera_ceiling": /* uint8 [224, 224, 3] */,
               "source_timestamp_ns": {"camera_ceiling": 1700000000121000000}},
              {"timestamp_ns": 1700000000235000000, "camera_ceiling": /* uint8 [224, 224, 3] */,
@@ -314,11 +320,13 @@ arrived; nothing is dropped for arriving early.
 
 | Value | Counts from |
 | --- | --- |
-| an arm's ready status (with the Start's id), `task_prompt`, extras | the Start's send time |
-| arm states and camera frames | when every configured arm is ready: the latest send time of the statuses that made them ready |
+| `task_prompt`, extras | the Start's send time |
+| an arm's ready answer | carrying the Start's `episode_attempt_id` (1.3); the arm is ready from when the answer was received |
+| arm states and camera frames | when every configured arm is ready: the latest of those times |
 
-A Start therefore clears the previous episode's prompt, extras and arm
-answers without dropping anything: they were sent before it. Samples taken
+A Start therefore clears the previous episode's prompt and extras without
+dropping anything: they were sent before it. Arm answers to an earlier Start
+carry its id. Samples taken
 before every arm was ready are dropped once it is, and later arrivals of such
 samples are ignored, so the first observation shows nothing of the trajectory
 the arms took to get ready. The observation count starts at 0 then.

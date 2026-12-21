@@ -97,7 +97,9 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
     ]
     assert value.field("id").to_pylist() == [2]
     assert value.field("task_prompt").to_pylist() == ["fold the towel"]
-    assert value.field("extras").to_pylist() == [{"phase": 2}]
+    assert value.field("extras").to_pylist() == [
+        {"values": {"phase": 2}, "source_timestamp_ns": {"phase": 0}}
+    ]
 
     # Images: one row per history time, oldest first, each camera with its shape;
     # every camera wired, in name order.
@@ -323,16 +325,21 @@ def test_extras_are_passed_on_with_their_declared_types(monkeypatch):
         [{"mode": "pinch", "open": False}],
         type=pa.struct([("mode", pa.string()), ("open", pa.bool_())]),
     )
-    script.add("grip", grip)
+    script.add("grip", grip, {"timestamp": 4})
     script.samples(5)
     script.start(timestamp=6)  # a new episode: nothing of the last one
     script.samples(7)
 
     outputs = script.run(monkeypatch)
+    nothing = {"phase": None, "grip": None}
     assert [value.field("extras").to_pylist()[0] for value, _ in outputs] == [
-        {"phase": None, "grip": None},
-        {"phase": 4, "grip": {"mode": "pinch", "open": False}},
-        {"phase": None, "grip": None},
+        {"values": nothing, "source_timestamp_ns": nothing},
+        {
+            "values": {"phase": 4, "grip": {"mode": "pinch", "open": False}},
+            # When each value was sent, like the tables' source times.
+            "source_timestamp_ns": {"phase": 3, "grip": 4},
+        },
+        {"values": nothing, "source_timestamp_ns": nothing},
     ]
     assert len({value.field("extras").type for value, _ in outputs}) == 1
 

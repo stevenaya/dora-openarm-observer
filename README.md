@@ -56,7 +56,7 @@ the row asks for.
   as it comes, once. Cameras not sent are neither waited for nor decoded.
 - **Extras.** Inputs declared in the settings, each a simple value or a struct
   of them, are passed on in the observation's `extras` field: the episode's
-  newest value, or null until one comes.
+  newest value, or null until one comes, and when it was sent.
 
 [docs/observation.md](docs/observation.md) describes the interfaces, the
 message formats, the loop, episodes, history and times, images and the edge
