@@ -25,6 +25,7 @@ import pyarrow as pa
 import time
 
 from . import config
+from .memory import keep_freed_memory
 from .source_time import SourceTime
 
 
@@ -271,6 +272,7 @@ def _build_output(buffers, timestamp, chosen, cameras, arms, decode_pool, extra)
 def main():
     """Keep the arms' and cameras' recent samples and send observations on every tick."""
     settings = config.load()
+    keep_freed_memory()
     configured = tuple(side for side in ARMS if side in settings.arms)
 
     node = dora.Node()
