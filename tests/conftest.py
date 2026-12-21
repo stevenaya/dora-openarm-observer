@@ -148,8 +148,8 @@ class Script:
             self.add(f"arm_{side}", arm(float(value)), {"timestamp": value})
         self.add("tick")
 
-    def run(self, monkeypatch, ticks=None):
-        """Run the observer on the events; ``ticks`` are its wall clock at each tick."""
+    def run(self, monkeypatch, times=None):
+        """Run the observer on the events; ``times``: its wall clock at each observation."""
         script = self
 
         class Node(list):
@@ -164,8 +164,8 @@ class Script:
                 assert name == "observation"
                 script.outputs.append((value, dict(metadata)))
 
-        if ticks is not None:
-            clock = iter(ticks)
+        if times is not None:
+            clock = iter(times)
             monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
         monkeypatch.setattr(observer.time, "monotonic_ns", lambda: script.clock)
         monkeypatch.setattr(observer.dora, "Node", lambda: Node(self.events))
