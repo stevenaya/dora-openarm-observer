@@ -86,7 +86,8 @@ def _arm_state(value):
 
 
 def _decode_camera(encoded):
-    image = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
+    """Decode one JPEG frame to RGB `[height, width, 3]` uint8."""
+    image = cv2.imdecode(encoded, cv2.IMREAD_COLOR_RGB)
     if image is None:
         raise ValueError("Failed to decode JPEG camera observation")
     return image
@@ -127,11 +128,7 @@ def _build_snapshot(latest, timestamp, decode_pool):
         for name in camera_names
     }
 
-    cameras = {}
-    for name in camera_names:
-        image = futures[name].result()
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        cameras[name] = image
+    cameras = {name: futures[name].result() for name in camera_names}
 
     return _Snapshot(
         timestamp=timestamp,
