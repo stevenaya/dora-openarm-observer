@@ -645,17 +645,102 @@ def test_a_frame_of_another_size_than_the_resize_expects_stops_the_observer(
         script.run(monkeypatch)
 
 
-def test_a_config_that_resizes_otherwise_starts_the_history_over(monkeypatch):
-    """Rows of different sizes cannot go into one table: the history restarts."""
+def source_times(value, camera):
+    return [row["source_timestamp_ns"][camera] for row in rows(value, "images")]
+
+
+def test_a_camera_that_is_not_sent_holds_nothing_back(monkeypatch):
+    """Neither waited for nor decoded: one that sends nothing, or garbage, changes nothing."""
     script = Script()
-    script.add("config", selection(images=(-FRAME_NS, 0)), ATTEMPT)
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    for side in script.arms:
+        script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
+    script.add("camera_ceiling", camera(1), {"timestamp": 1})
+    script.add(
+        "camera_head_left", pa.array(b"no jpeg", type=pa.uint8()), {"timestamp": 1}
+    )
+    script.add("tick")
+
+    ((value, metadata),) = script.run(monkeypatch)
+    assert list(rows(value, "images")[0]) == [
+        "timestamp_ns",
+        "camera_ceiling",
+        "source_timestamp_ns",
+    ]
+
+
+def test_a_camera_added_later_fills_the_rows_before_it_with_its_first_image(
+    monkeypatch,
+):
+    script = Script()
+    script.add(
+        "config",
+        selection(cameras=["camera_head_left"], images=(-FRAME_NS, 0)),
+        ATTEMPT,
+    )
     script.start()
     script.samples(1)
-    script.add("config", selection(images=(-FRAME_NS, 0), resize=[CEILING_UP]), ATTEMPT)
+    both = ["camera_head_left", "camera_ceiling"]
+    script.add("config", selection(cameras=both, images=(-FRAME_NS, 0)), ATTEMPT)
     script.samples(2)
     outputs = script.run(monkeypatch, ticks=[FRAME_NS, 2 * FRAME_NS])
-    rows_ = rows(outputs[1][0], "images")
-    # Both rows are the one snapshot taken since: the earlier one is gone.
-    assert [row["timestamp_ns"] for row in rows_] == [2 * FRAME_NS] * 2
-    image = outputs[1][0].field("images").values.field("camera_ceiling")
-    assert image.to_numpy_ndarray().shape == (2, 4, 6, 3)
+
+    value = outputs[1][0]
+    # The rows keep their times; the head camera has both, the ceiling only the second.
+    assert [row["timestamp_ns"] for row in rows(value, "images")] == [
+        FRAME_NS,
+        2 * FRAME_NS,
+    ]
+    assert source_times(value, "camera_head_left") == [1, 2]
+    assert source_times(value, "camera_ceiling") == [2, 2]
+
+
+def test_a_camera_resized_otherwise_starts_only_its_own_history_over(monkeypatch):
+    script = Script()
+    script.add(
+        "config", selection(images=(-FRAME_NS, 0), states=(-FRAME_NS, 0)), ATTEMPT
+    )
+    script.start()
+    script.samples(1)
+    resized = selection(
+        images=(-FRAME_NS, 0), states=(-FRAME_NS, 0), resize=[CEILING_UP]
+    )
+    script.add("config", resized, ATTEMPT)
+    script.samples(2)
+    outputs = script.run(monkeypatch, ticks=[FRAME_NS, 2 * FRAME_NS])
+
+    value = outputs[1][0]
+    # The ceiling's images before the change were cut otherwise: only the new one is used.
+    assert source_times(value, "camera_ceiling") == [2, 2]
+    ceiling = value.field("images").values.field("camera_ceiling")
+    assert ceiling.to_numpy_ndarray().shape == (2, 4, 6, 3)
+    # Every other camera and the state keep their history.
+    assert source_times(value, "camera_head_left") == [1, 2]
+    assert qpos(value) == [[1.0] * 16, [2.0] * 16]
+
+
+def test_a_camera_no_longer_sent_leaves_the_history(monkeypatch):
+    """Sent again later, it starts over as a new camera: its old images are gone."""
+    both = ["camera_head_left", "camera_ceiling"]
+    script = Script()
+    script.add(
+        "config", selection(cameras=both, images=(-2 * FRAME_NS, -FRAME_NS, 0)), ATTEMPT
+    )
+    script.start()
+    script.samples(1)
+    script.add(
+        "config",
+        selection(cameras=["camera_head_left"], images=(-2 * FRAME_NS, -FRAME_NS, 0)),
+        ATTEMPT,
+    )
+    script.samples(2)
+    script.add(
+        "config", selection(cameras=both, images=(-2 * FRAME_NS, -FRAME_NS, 0)), ATTEMPT
+    )
+    script.samples(3)
+    outputs = script.run(monkeypatch, ticks=[FRAME_NS, 2 * FRAME_NS, 3 * FRAME_NS])
+
+    value = outputs[2][0]
+    assert source_times(value, "camera_head_left") == [1, 2, 3]
+    assert source_times(value, "camera_ceiling") == [3, 3, 3]

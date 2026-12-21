@@ -11,8 +11,8 @@ are not accepted. Camera inputs contain JPEG bytes, decoded in parallel.
 Connect `command` and each configured `arm_<side>_status` as well as `tick`,
 and `config` to the policy node's `observer_config` output.
 After `start`, output waits for all configured arms to report `started` or
-`aligned` for the current attempt, then waits for fresh arm and camera
-samples. `stop`, `intervene`, and `quit` pause output and clear history.
+`aligned` for the current attempt, then waits for fresh samples of both arms
+and of the cameras sent. `stop`, `intervene`, and `quit` pause output and clear history.
 Startup samples are not reused. A `start` without `episode_attempt_id` in its
 metadata stops the node.
 
@@ -67,11 +67,16 @@ or a camera this observer does not have stops the node.
   arrives first does not matter, and no observation of an episode is built
   from the selection of the one before. A task change without a Start keeps
   the selection.
+- Only the cameras sent are waited for, decoded and kept in the history; a
+  camera not sent may deliver nothing at all. A camera without a `resize`
+  entry is sent as it delivers its images.
 - A later `config` takes effect with the next tick. The snapshots already taken
-  are kept, so a longer history is filled from them as far as they reach;
-  when its `resize` differs from the one before, the history starts over.
-- Every camera is decoded and kept on every tick; `cameras` only selects what
-  is sent. A camera without a `resize` entry is sent as it delivers its images.
+  are kept, so a longer history is filled from them as far as they reach. A
+  camera no longer sent, or sent with another `resize`, is taken out of them;
+  a camera added (again) has images from the next tick on, and the rows from
+  before its first image show that first image. The row's `timestamp_ns` stays
+  the time of its snapshot; the camera's `source_timestamp_ns` tells where its
+  image came from.
 
 ## The `observation` output
 
