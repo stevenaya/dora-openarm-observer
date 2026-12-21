@@ -378,10 +378,12 @@ def main():
                 if (
                     status in READY_STATUSES
                     and arm_status[event_id] not in READY_STATUSES
-                    and episode_attempt_id is not None
+                    and episode_active
                     and event["metadata"].get("episode_attempt_id")
-                    != episode_attempt_id
+                    != started_attempt_id
                 ):
+                    # The arm answers a Start with that command's metadata;
+                    # this answers another one.
                     continue
                 was_ready = all(
                     value in READY_STATUSES for value in arm_status.values()
