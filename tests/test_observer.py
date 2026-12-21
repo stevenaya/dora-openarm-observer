@@ -83,6 +83,10 @@ def selection(cameras=None, images=(0,), states=(0,)):
     )
 
 
+# The identity of the episode in tests that have only one.
+ATTEMPT = {"episode_attempt_id": "attempt"}
+
+
 class Script:
     """Events for one run of the observer loop, and what it sent."""
 
@@ -95,6 +99,7 @@ class Script:
         )
 
     def start(self, **identity):
+        identity = identity or ATTEMPT
         self.add("command", pa.array(["start"]), identity)
         for side in self.arms:
             self.add(f"arm_{side}_status", pa.array(["started"]), identity)
@@ -136,10 +141,7 @@ def qpos(value):
 
 
 @pytest.mark.parametrize("arms", [("right", "left"), ("right",)])
-@pytest.mark.parametrize("identified", [True, False])
-def test_start_waits_for_current_arms_and_fresh_observations(
-    monkeypatch, arms, identified
-):
+def test_start_waits_for_current_arms_and_fresh_observations(monkeypatch, arms):
     script = Script(arms)
 
     def status(side, value, metadata=None):
@@ -148,15 +150,14 @@ def test_start_waits_for_current_arms_and_fresh_observations(
     for side in arms:
         status(side, "started")  # Startup status must not satisfy the next Start.
     for attempt in range(2):
-        identity = {"episode_attempt_id": str(attempt)} if identified else {}
+        identity = {"episode_attempt_id": str(attempt)}
         script.add("config", selection(), identity)
         script.add("command", pa.array(["start"]), identity)
         script.samples(1)
-        if identified:
-            for side in arms:
-                status(side, "stopped")
-                status(side, "started", {"episode_attempt_id": "old"})
-            script.samples(2)
+        for side in arms:
+            status(side, "stopped")
+            status(side, "started", {"episode_attempt_id": "old"})
+        script.samples(2)
         for side in arms[:-1]:
             status(side, "started", identity)
             script.samples(3)
@@ -176,9 +177,7 @@ def test_start_waits_for_current_arms_and_fresh_observations(
     for index, (value, metadata) in enumerate(outputs):
         assert qpos(value) == [[10 + index // 2] * (8 * len(arms))]
         assert value.field("id").to_pylist() == [index % 2]
-        assert metadata.get("episode_attempt_id") == (
-            str(index // 2) if identified else None
-        )
+        assert metadata["episode_attempt_id"] == str(index // 2)
         assert metadata["state_parts"] == list(arms)
         assert metadata["state_part_sizes"] == [8] * len(arms)
 
@@ -309,7 +308,7 @@ def test_observation_is_one_row_with_an_image_table_and_a_state_table(monkeypatc
 
 def test_history_rows_are_the_snapshots_nearest_to_the_times_asked_for(monkeypatch):
     script = Script()
-    script.add("config", selection(images=(-100, 0), states=(-260, -40, 0)))
+    script.add("config", selection(images=(-100, 0), states=(-260, -40, 0)), ATTEMPT)
     script.start()
     for index in range(4):
         script.samples(index)
@@ -369,16 +368,17 @@ def test_nothing_is_sent_before_a_config_and_a_new_one_applies_to_the_next_tick(
     script = Script()
     script.start()
     script.samples(0)  # No config yet: no observation.
-    script.add("config", selection())
+    script.add("config", selection(), ATTEMPT)
     for index in (1, 2):
         script.samples(index)
     # The policy node asks for something else in mid-episode.
     script.add(
         "config",
         selection(cameras=["camera_ceiling"], images=(-FRAME_NS, 0), states=(0,)),
+        ATTEMPT,
     )
     script.samples(3)
-    script.add("config", selection(cameras=[]))
+    script.add("config", selection(cameras=[]), ATTEMPT)
     script.samples(4)
     ticks = [index * FRAME_NS for index in range(1, 5)]
     outputs = script.run(monkeypatch, ticks)
@@ -500,3 +500,10 @@ def test_joint_state_source_time_follows_the_locked_field(monkeypatch):
         ValueError, match="arm_left.*locked timestamp field 'observation_timestamp'"
     ):
         observer.main()
+
+
+def test_a_start_without_an_attempt_id_stops_the_observer(monkeypatch):
+    script = Script()
+    script.add("command", pa.array(["start"]))
+    with pytest.raises(RuntimeError, match="episode_attempt_id"):
+        script.run(monkeypatch)
