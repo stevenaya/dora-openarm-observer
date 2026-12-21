@@ -63,6 +63,13 @@ metadata. During an episode, an arm's change from not ready to ready counts only
 when its `episode_attempt_id` is the Start's (section 3); other statuses are
 applied whatever their metadata.
 
+For inference the arm node runs without its align mode (`--no-align`), and its
+answer to a Start is `started`. `aligned` comes only in align mode, used for the
+initial alignment when collecting data: after `started` the arm is moved step by
+step to the first commanded position, then reports `aligned`. The observer
+sends from `started` on; it could not wait for `aligned`, because the commands
+that align the arm come from chunks asked for with observations.
+
 ### 1.4 `command` input
 
 The first element of the value is a string.
