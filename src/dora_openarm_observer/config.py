@@ -18,6 +18,8 @@ import json
 import os
 from typing import Literal
 
+import pyarrow as pa
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -28,6 +30,20 @@ from pydantic import (
 )
 
 ENV_VAR = "OBSERVER"
+
+# The inputs the observer has of its own; an extra may not take one of these
+# names, nor one that starts like an arm's or a camera's.
+OWN_INPUTS = ("tick", "config", "command", "task_prompt")
+OWN_PREFIXES = ("arm_", "camera_")
+
+# The types an extra, or a field of an extra, may have.
+SimpleType = Literal["bool", "int64", "float64", "string"]
+ARROW_TYPES = {
+    "bool": pa.bool_(),
+    "int64": pa.int64(),
+    "float64": pa.float64(),
+    "string": pa.string(),
+}
 
 
 class ConfigError(ValueError):
@@ -46,6 +62,9 @@ class ObserverConfig(BaseModel):
     # Persistent JPEG decode threads.
     decode_workers: int = Field(default=4, gt=0)
     arms: list[Literal["right", "left"]] = ["right", "left"]
+    # Inputs passed on as they come, each named by its input: a simple value,
+    # or a struct of simple values.
+    extras: dict[str, SimpleType | dict[str, SimpleType]] = {}
 
     @field_validator("arms")
     @classmethod
@@ -53,6 +72,26 @@ class ObserverConfig(BaseModel):
         if not value or len(set(value)) != len(value):
             raise ValueError("must list 'right' and/or 'left' once each")
         return value
+
+    @field_validator("extras")
+    @classmethod
+    def _extra_names(cls, value):
+        for name, kind in value.items():
+            if name in OWN_INPUTS or name.startswith(OWN_PREFIXES):
+                raise ValueError(f"{name!r} is an input of the observer's own")
+            if isinstance(kind, dict) and not kind:
+                raise ValueError(f"{name!r} must have at least one field")
+        return value
+
+    @property
+    def extra_types(self):
+        """Extra name -> the Arrow type of its one value."""
+        return {
+            name: ARROW_TYPES[kind]
+            if isinstance(kind, str)
+            else pa.struct([(field, ARROW_TYPES[item]) for field, item in kind.items()])
+            for name, kind in self.extras.items()
+        }
 
 
 class Resize(BaseModel):
