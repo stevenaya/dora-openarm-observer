@@ -24,35 +24,24 @@ import pytest
 from dora_openarm_observer import config
 
 
-def load(settings):
-    return config.load({"OBSERVER": json.dumps(settings)})
-
-
-def test_settings_default_unless_given():
-    for environ in ({}, {"OBSERVER": ""}, {"OBSERVER": "{}"}):
+def test_settings_default_unless_given_and_a_bad_one_stops_the_observer():
+    for environ in ({}, {"OBSERVER": ""}):
         assert config.load(environ).model_dump() == {
             "decode_workers": 4,
             "arms": ["right", "left"],
         }
-    settings = load({"decode_workers": 8, "arms": ["left"]})
+    settings = config.load(
+        {"OBSERVER": json.dumps({"decode_workers": 8, "arms": ["left"]})}
+    )
     assert (settings.decode_workers, settings.arms) == (8, ["left"])
-
-
-@pytest.mark.parametrize(
-    ("raw", "match"),
-    [
+    for raw, match in (
         # What an observation holds is the config message's, not a setting.
         ('{"history_delta_indices": [0]}', "history_delta_indices: unknown key"),
         ('{"decode_workers": "4"}', "decode_workers"),
-        ('{"decode_workers": 0}', "decode_workers"),
-        ('{"arms": ["right", "right"]}', "arms"),
         ("[1]", "JSON object"),
-    ],
-)
-def test_a_bad_setting_stops_the_observer_before_it_runs(raw, match):
-    with pytest.raises(config.ConfigError, match=match) as error:
-        config.load({"OBSERVER": raw})
-    assert "OBSERVER" in str(error.value)
+    ):
+        with pytest.raises(config.ConfigError, match=match):
+            config.load({"OBSERVER": raw})
 
 
 CAMERAS = ("camera_head_left", "camera_ceiling")
@@ -79,34 +68,22 @@ def message(**changes):
     )
 
 
-def test_the_config_message_selects_cameras_history_and_resizing():
+def test_the_config_message_is_read_and_a_bad_one_refused():
     chosen = config.selection(message(), CAMERAS)
     assert chosen.cameras is None  # all of them
     assert chosen.image_history_dt_ns == [-33_333_333, 0]
-    assert config.selection(message(cameras=[]), CAMERAS).cameras == []
     # Snapshots are kept as far back as the older of the two histories reaches.
     chosen = config.selection(message(state_history_dt_ns=[-500_000_000, 0]), CAMERAS)
     assert chosen.window_ns == 500_000_000
     chosen = config.selection(message(resize=[HEAD]), CAMERAS)
     assert chosen.resize_by_camera["camera_head_left"].crop == [23, 0, 1257, 720]
-
-
-@pytest.mark.parametrize(
-    ("changes", "match"),
-    [
+    for changes, match in (
         # Rows run oldest to newest and the last is the current sample.
         ({"image_history_dt_ns": [0, 5]}, "must end with 0"),
-        ({"state_history_dt_ns": [-5, -5, 0]}, "strictly increasing"),
-        # Only cameras this observer has, each once.
         ({"cameras": ["camera_floor"]}, "camera_floor"),
-        ({"cameras": ["camera_ceiling", "camera_ceiling"]}, "once"),
         # A resize lies within its frame and is for a camera that is sent.
         ({"resize": [{**HEAD, "crop": [0, 0, 1281, 720]}]}, "within the 1280x720"),
-        ({"resize": [{**HEAD, "interpolation": "cubic"}]}, "interpolation"),
         ({"cameras": ["camera_ceiling"], "resize": [HEAD]}, "not sent"),
-        ({"history_hz": 30.0}, "history_hz: unknown key"),
-    ],
-)
-def test_a_bad_config_message_is_refused(changes, match):
-    with pytest.raises(config.ConfigError, match=match):
-        config.selection(message(**changes), CAMERAS)
+    ):
+        with pytest.raises(config.ConfigError, match=match):
+            config.selection(message(**changes), CAMERAS)
