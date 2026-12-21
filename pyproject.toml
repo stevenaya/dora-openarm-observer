@@ -16,7 +16,7 @@
 name = "dora-openarm-observer"
 version = "1.1.0"
 authors = [{ name = "Enactic, Inc." }]
-description = "Dora node to collect the last observertion"
+description = "Dora node that sends OpenArm observations with their history"
 license = { text = "Apache-2.0" }
 readme = "README.md"
 requires-python = ">=3.10"

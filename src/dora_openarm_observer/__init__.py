@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dora node to collect the last observertion."""
+"""Dora node that sends OpenArm observations with their history."""
 
 import os
 
