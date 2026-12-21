@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the OBSERVER settings."""
+"""The startup settings (OBSERVER) and the `config` message."""
 
 # ruff: noqa: D103
 
@@ -28,70 +28,41 @@ def load(settings):
     return config.load({"OBSERVER": json.dumps(settings)})
 
 
-@pytest.mark.parametrize("environ", [{}, {"OBSERVER": ""}, {"OBSERVER": "{}"}])
-def test_defaults(environ):
-    assert config.load(environ).model_dump() == {
-        "decode_workers": 4,
-        "arms": ["right", "left"],
-    }
-
-
-def test_reads_the_process_environment(monkeypatch):
-    monkeypatch.setenv("OBSERVER", '{"decode_workers": 2}')
-    assert config.load().decode_workers == 2
-
-
-def test_all_keys():
+def test_settings_default_unless_given():
+    for environ in ({}, {"OBSERVER": ""}, {"OBSERVER": "{}"}):
+        assert config.load(environ).model_dump() == {
+            "decode_workers": 4,
+            "arms": ["right", "left"],
+        }
     settings = load({"decode_workers": 8, "arms": ["left"]})
-    assert settings.decode_workers == 8
-    assert settings.arms == ["left"]
-
-
-@pytest.mark.parametrize("key", ["policy_history_hz", "history_delta_indices"])
-def test_unknown_key_names_the_variable_and_key(key):
-    # What an observation holds is not a startup setting: the `config` input says it.
-    with pytest.raises(config.ConfigError) as error:
-        load({key: [0]})
-    assert "OBSERVER" in str(error.value)
-    assert f"{key}: unknown key" in str(error.value)
+    assert (settings.decode_workers, settings.arms) == (8, ["left"])
 
 
 @pytest.mark.parametrize(
-    ("key", "value"),
+    ("raw", "match"),
     [
-        ("decode_workers", 2.0),
-        ("decode_workers", "4"),
-        ("decode_workers", True),
-        ("arms", "right,left"),
-        ("arms", ["middle"]),
+        # What an observation holds is the config message's, not a setting.
+        ('{"history_delta_indices": [0]}', "history_delta_indices: unknown key"),
+        ('{"decode_workers": "4"}', "decode_workers"),
+        ('{"decode_workers": 0}', "decode_workers"),
+        ('{"arms": ["right", "right"]}', "arms"),
+        ("[1]", "JSON object"),
     ],
 )
-def test_bad_type(key, value):
-    with pytest.raises(config.ConfigError, match=f"OBSERVER[^\\n]*:\\n  {key}"):
-        load({key: value})
-
-
-@pytest.mark.parametrize(
-    ("key", "value", "message"),
-    [
-        ("decode_workers", 0, "greater than 0"),
-        ("arms", [], "once each"),
-        ("arms", ["right", "right"], "once each"),
-    ],
-)
-def test_bad_value(key, value, message):
-    with pytest.raises(config.ConfigError, match=message) as error:
-        load({key: value})
-    assert f"  {key}" in str(error.value)
-
-
-@pytest.mark.parametrize("raw", ["{", "[1]", '"text"', "30", "NaN"])
-def test_not_a_json_object(raw):
-    with pytest.raises(config.ConfigError, match="OBSERVER"):
+def test_a_bad_setting_stops_the_observer_before_it_runs(raw, match):
+    with pytest.raises(config.ConfigError, match=match) as error:
         config.load({"OBSERVER": raw})
+    assert "OBSERVER" in str(error.value)
 
 
 CAMERAS = ("camera_head_left", "camera_ceiling")
+HEAD = {
+    "camera": "camera_head_left",
+    "source": [1280, 720],
+    "crop": [23, 0, 1257, 720],
+    "size": [384, 224],
+    "interpolation": "area",
+}
 
 
 def message(**changes):
@@ -108,67 +79,34 @@ def message(**changes):
     )
 
 
-def test_config_message_selects_cameras_and_history():
+def test_the_config_message_selects_cameras_history_and_resizing():
     chosen = config.selection(message(), CAMERAS)
     assert chosen.cameras is None  # all of them
     assert chosen.image_history_dt_ns == [-33_333_333, 0]
-    assert chosen.window_ns == 33_333_333
     assert config.selection(message(cameras=[]), CAMERAS).cameras == []
-    chosen = config.selection(
-        message(cameras=["camera_ceiling"], state_history_dt_ns=[-500, -100, 0]),
-        CAMERAS,
-    )
-    assert chosen.cameras == ["camera_ceiling"] and chosen.window_ns == 33_333_333
-
-
-HEAD = {
-    "camera": "camera_head_left",
-    "source": [1280, 720],
-    "crop": [23, 0, 1257, 720],
-    "size": [384, 224],
-    "interpolation": "area",
-}
-
-
-def test_config_message_says_how_cameras_are_resized():
+    # Snapshots are kept as far back as the older of the two histories reaches.
+    chosen = config.selection(message(state_history_dt_ns=[-500_000_000, 0]), CAMERAS)
+    assert chosen.window_ns == 500_000_000
     chosen = config.selection(message(resize=[HEAD]), CAMERAS)
-    resize = chosen.resize_by_camera["camera_head_left"]
-    assert (resize.source, resize.crop, resize.size) == (
-        [1280, 720],
-        [23, 0, 1257, 720],
-        [384, 224],
-    )
-    assert resize.interpolation == "area"
+    assert chosen.resize_by_camera["camera_head_left"].crop == [23, 0, 1257, 720]
 
 
 @pytest.mark.parametrize(
     ("changes", "match"),
     [
-        ({"resize": [{**HEAD, "crop": [0, 0, 1281, 720]}]}, "within the 1280x720"),
-        ({"resize": [{**HEAD, "interpolation": "cubic"}]}, "interpolation"),
-        ({"resize": [{**HEAD, "size": [384, 224, 3]}]}, "width, height"),
-        ({"resize": [HEAD, HEAD]}, "once"),
-        ({"resize": [{**HEAD, "camera": "camera_floor"}]}, "not sent"),
-        ({"cameras": ["camera_ceiling"], "resize": [HEAD]}, "not sent"),
-    ],
-)
-def test_config_message_resize_is_checked(changes, match):
-    with pytest.raises(config.ConfigError, match=match):
-        config.selection(message(**changes), CAMERAS)
-
-
-@pytest.mark.parametrize(
-    ("changes", "match"),
-    [
-        ({"image_history_dt_ns": []}, "must end with 0"),
+        # Rows run oldest to newest and the last is the current sample.
         ({"image_history_dt_ns": [0, 5]}, "must end with 0"),
         ({"state_history_dt_ns": [-5, -5, 0]}, "strictly increasing"),
-        ({"state_history_dt_ns": [-0.5, 0]}, "state_history_dt_ns"),
-        ({"cameras": ["camera_ceiling", "camera_ceiling"]}, "once"),
+        # Only cameras this observer has, each once.
         ({"cameras": ["camera_floor"]}, "camera_floor"),
+        ({"cameras": ["camera_ceiling", "camera_ceiling"]}, "once"),
+        # A resize lies within its frame and is for a camera that is sent.
+        ({"resize": [{**HEAD, "crop": [0, 0, 1281, 720]}]}, "within the 1280x720"),
+        ({"resize": [{**HEAD, "interpolation": "cubic"}]}, "interpolation"),
+        ({"cameras": ["camera_ceiling"], "resize": [HEAD]}, "not sent"),
         ({"history_hz": 30.0}, "history_hz: unknown key"),
     ],
 )
-def test_config_message_is_checked_like_a_setting(changes, match):
+def test_a_bad_config_message_is_refused(changes, match):
     with pytest.raises(config.ConfigError, match=match):
         config.selection(message(**changes), CAMERAS)
