@@ -309,11 +309,15 @@ def main():
     heard = {}
     silent = set()
 
+    # The newest frame of each camera when the last observation was sent.
+    shown = {}
+
     def restart():
         """Forget what was sampled: the next observation is the first of its history."""
         nonlocal observation_id
         for samples in buffers.values():
             samples.clear()
+        shown.clear()
         observation_id = 0
         # A new sample is expected from now on.
         heard.update(dict.fromkeys(buffers, time.monotonic_ns()))
@@ -344,6 +348,54 @@ def main():
                     flush=True,
                 )
 
+    def may_send():
+        """Whether this episode's selection is held and every arm has answered its Start."""
+        return (
+            chosen is not None
+            and chosen_attempt_id == started_attempt_id
+            and episode_active
+            and all(status in READY_STATUSES for status in arm_status.values())
+        )
+
+    def has_samples():
+        """Whether both arms and every camera sent have a sample taken since the last clear."""
+        return all(buffers[name] for name in (*arm_inputs, *sent(chosen)))
+
+    def send_observation():
+        nonlocal observation_id
+        # The observation's time: taken before decoding, so that what follows
+        # counts as delay after it. Each row asks for this time plus its
+        # offset; every input shows its sample nearest to that.
+        timestamp = time.time_ns()
+        phase = last_phase_classifier_result
+        if phase is not None and len(phase) != 1:
+            raise ValueError("Phase classifier result must contain exactly one row")
+        output, metadata = _build_output(
+            buffers,
+            timestamp,
+            chosen,
+            sent(chosen),
+            configured,
+            decode_pool,
+            {
+                "id": pa.array([observation_id], type=pa.int64()),
+                "task_prompt": pa.array([last_task_prompt], type=pa.string()),
+                "phase_classifier_result": pa.nulls(1) if phase is None else phase,
+            },
+        )
+        metadata["episode_number"] = episode_number
+        metadata["episode_attempt_id"] = episode_attempt_id
+        node.send_output("observation", output, metadata)
+        observation_id += 1
+        # Every camera's newest frame counts as seen, sent or not: one sent
+        # again later has to bring a new frame to count as having one.
+        for name in available:
+            if buffers[name]:
+                shown[name] = buffers[name][-1].source_timestamp
+
+    # Whether new frames brought out an observation since the last tick.
+    sent_since_tick = False
+
     try:
         for event in node:
             if event["type"] == "STOP":
@@ -354,52 +406,18 @@ def main():
             # Main process
             event_id = event["id"]
             if event_id == "tick":
-                if (
-                    chosen is None
-                    or chosen_attempt_id != started_attempt_id
-                    or not episode_active
-                    or any(
-                        status not in READY_STATUSES for status in arm_status.values()
-                    )
-                ):
-                    # Nothing is sent without the selection for this episode,
-                    # outside an episode, or before every arm is ready.
+                # Nothing is sent without the selection for this episode,
+                # outside an episode, or before every arm is ready.
+                if not may_send():
                     continue
                 report_silent_cameras(sent(chosen))
-                if any(not buffers[name] for name in (*arm_inputs, *sent(chosen))):
-                    # Nor before both arms and every camera sent have a sample
-                    # taken since.
+                if sent_since_tick:
+                    # New frames brought one out since the last tick.
+                    sent_since_tick = False
                     continue
-
-                # The observation's time: taken before decoding, so that what
-                # follows counts as delay after it. Each row asks for this time
-                # plus its offset; every input shows its sample nearest to that.
-                timestamp = time.time_ns()
-
-                phase = last_phase_classifier_result
-                if phase is not None and len(phase) != 1:
-                    raise ValueError(
-                        "Phase classifier result must contain exactly one row"
-                    )
-                output, metadata = _build_output(
-                    buffers,
-                    timestamp,
-                    chosen,
-                    sent(chosen),
-                    configured,
-                    decode_pool,
-                    {
-                        "id": pa.array([observation_id], type=pa.int64()),
-                        "task_prompt": pa.array([last_task_prompt], type=pa.string()),
-                        "phase_classifier_result": (
-                            pa.nulls(1) if phase is None else phase
-                        ),
-                    },
-                )
-                metadata["episode_number"] = episode_number
-                metadata["episode_attempt_id"] = episode_attempt_id
-                node.send_output("observation", output, metadata)
-                observation_id += 1
+                # Otherwise the tick does, if every input has a sample.
+                if has_samples():
+                    send_observation()
 
             elif event_id == "config":
                 # Takes effect with the next tick. Every camera's frames are
@@ -483,7 +501,7 @@ def main():
                 sample = _Sample(event["value"], source_time.camera(event["metadata"]))
                 keep(event_id, sample)
                 if episode_active and chosen is not None and event_id in sent(chosen):
-                    # Decoded in the background, ready by the time a tick shows it.
+                    # Decoded in the background, ready by the time it is shown.
                     resize = chosen.resize_by_camera.get(event_id)
                     sample.decoding = (
                         resize,
@@ -495,6 +513,19 @@ def main():
                 if event_id in silent:
                     silent.discard(event_id)
                     print(f"{event_id} brings frames again", flush=True)
+                if (
+                    may_send()
+                    and event_id in sent(chosen)
+                    and has_samples()
+                    and all(
+                        buffers[name][-1].source_timestamp > shown.get(name, -1)
+                        for name in sent(chosen)
+                    )
+                ):
+                    # Every camera sent has a frame the last observation did
+                    # not show: send now rather than at the next tick.
+                    send_observation()
+                    sent_since_tick = True
     finally:
         decode_pool.shutdown(wait=True)
 
