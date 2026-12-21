@@ -255,7 +255,7 @@ def _build_output(history, chosen, cameras, extra):
 
 
 def main():
-    """Collect the last observation."""
+    """Sample the arms and cameras on every tick and send observations."""
     settings = config.load()
     arms = settings.arms
 
