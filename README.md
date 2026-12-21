@@ -1,87 +1,146 @@
 # dora-openarm-observer
 
-A [Dora](https://dora-rs.ai/) node that collects the last observation for OpenArm.
+A [Dora](https://dora-rs.ai/) node that turns the OpenArm arms' states and
+camera frames into observations for the policy node. It keeps each input's
+recent samples, and sends an observation as soon as every camera sent has a
+new frame. Each observation holds the history the model reads: rows of images
+and rows of state, each row showing every input's sample nearest to the time
+the row asks for.
 
-## Usage
+## Inputs and output
 
-Connect `arm_right` / `arm_left` to the arm's `state` output: a length-one
-Arrow struct of lists with at least `qpos: list<float32>`. Flat position arrays
-are not accepted. Camera inputs contain JPEG bytes, decoded in parallel.
+| Input | Value | |
+| --- | --- | --- |
+| `arm_right`, `arm_left` | The arm's `state`: a length-one Arrow struct of lists with at least `qpos: list<float32>` | Flat position arrays are not accepted |
+| `camera_wrist_right`, `camera_wrist_left`, `camera_head_left`, `camera_head_right`, `camera_ceiling` | JPEG bytes as a flat uint8 array | |
+| `arm_right_status`, `arm_left_status` | The arm's status (`started`, `aligned`, ...) | |
+| `command` | `start`, `stop`, `intervene`, `quit` | |
+| `task_prompt` | The task's text | |
+| `phase_classifier_result` | One row, passed on as it is | Optional |
+| `config` | What an observation holds | From the policy node's `observer_config` output |
+| `tick` | Anything | A Dora timer; see below |
 
-Connect `command` and each configured `arm_<side>_status` as well as `tick`,
-and `config` to the policy node's `observer_config` output.
-After `start`, output waits for all configured arms to report `started` or
-`aligned` for the current attempt, then waits for fresh samples of both arms
-and of the cameras sent. `stop`, `intervene`, and `quit` pause output and clear history.
-Startup samples are not reused. A `start` without `episode_attempt_id` in its
-metadata stops the node.
+The output is `observation`.
 
-An observation is sent as soon as every camera sent has a frame that came after
-the last observation, so it shows the newest frames without waiting for a tick.
-The tick sends one when no new frames have since the tick before: when a
-camera brings none, or when no camera is sent.
+Only the configured arms (setting `arms`) are taken: an arm left out may still
+be wired, but its state and wrist camera are ignored.
+
+An observation can be tens of megabytes: five full-size rows of four cameras
+are 40 MB. Give the node a Dora shared-memory pool that holds several, or
+every send falls back to a slower path and the node falls behind its inputs:
+
+```yaml
+  - id: observer
+    path: dora-openarm-observer
+    env:
+      DORA_NODE_SHM_POOL_SIZE: '268435456'
+```
 
 ## Settings
 
 The startup settings come from one environment variable, `OBSERVER`, holding a
-JSON object. There are no command-line flags and no per-setting environment
-variables. Unset or empty means all defaults. An unknown key, a wrong type
+JSON object. Unset or empty means all defaults. An unknown key, a wrong type
 (values are not converted: `"4"` is not a number) or an invalid value stops
 the node at startup with an error that names `OBSERVER` and the key.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `decode_workers` | int | `4` | Persistent JPEG decode threads |
-| `arms` | list of `"right"` / `"left"` | `["right", "left"]` | The arms observed: output waits for these, and only their state and wrist cameras are taken |
+| `decode_workers` | int | `4` | JPEG decode threads |
+| `arms` | list of `"right"` / `"left"` | `["right", "left"]` | The arms observed |
 
 ```sh
 export OBSERVER='{"decode_workers": 6}'
 ```
 
-What an observation holds is not a startup setting. It follows from what the
-model reads, so the policy node says it, with the `config` input.
+What an observation holds is not a setting: it follows from what the model
+reads, and the policy node says it with the `config` input.
 
 ## The `config` input
 
-A length-one Arrow struct array; the policy node sends it at every Start, with
+A length-one Arrow struct array. The policy node sends it at every Start, with
 that Start's `episode_attempt_id` in the metadata. It is always the complete
 selection: a later message replaces the earlier one.
 
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `cameras` | list<string>, nullable | The cameras to send. `null`: all of them. `[]`: none. |
-| `image_history_dt_ns` | list<int64> | When each image row is taken, in nanoseconds relative to the observation |
+| `image_history_dt_ns` | list<int64> | The time of each image row, in nanoseconds relative to the observation |
 | `state_history_dt_ns` | list<int64> | The same for the state rows |
 | `resize` | list<struct> | The cameras whose images are cut and resized before they are sent; `[]`: none |
+
+Each history list is strictly increasing and ends with `0`: rows run **oldest
+to newest, the last row is the current sample**.
 
 Each `resize` entry is `{camera: string, source: list<int64>, crop:
 list<int64>, size: list<int64>, interpolation: string}`. Every frame of that
 camera must be `source` pixels (width, height); a frame of another size stops
 the node. `crop` (x0, y0, x1, y1 in source pixels) is cut out and resized to
 `size` (width, height) with OpenCV's `INTER_AREA` (`"area"`) or `INTER_LINEAR`
-(`"linear"`), in the decode threads, once per frame. The camera must be one that
-is sent. The policy node takes these entries from the model card unchanged.
+(`"linear"`). The camera must be one that is sent. The policy node takes these
+entries from the model card unchanged. A camera without an entry is sent as it
+delivers its images.
 
-Each history list is strictly increasing and ends with `0`: rows run **oldest
-to newest, the last row is the current sample**. The message is checked like a
-startup setting: an unknown field, a wrong type, a history that breaks the rule
-or a camera this observer does not have stops the node.
+The message is checked like a startup setting: an unknown field, a wrong type,
+a history that breaks the rule, a camera this observer does not have or a
+`resize` that does not fit stops the node.
 
-- Observations are sent only while the `config` held is the one for the last
-  Start: its `episode_attempt_id` equals that command's. Which of the two
-  arrives first does not matter, and no observation of an episode is built
-  from the selection of the one before. A task change without a Start keeps
-  the selection.
-- Only the cameras sent are waited for and decoded; a camera not sent may
-  deliver nothing at all. A camera sent that has brought
-  no new frame for a second, while observations are due, is reported once in
-  the log: its last frame keeps being sent, or, when it has brought none
-  since the history was cleared, nothing is sent until it does. Its next frame
-  is reported too. A camera without a `resize`
-  entry is sent as it delivers its images.
-- A later `config` takes effect with the next tick. Every input's samples
-  are kept as they came, so a camera newly sent, or cut and resized otherwise,
-  shows its own past frames, made the new way.
+A later `config` takes effect with the next observation. Every input's samples
+are kept as they came, so a camera newly sent, or cut and resized otherwise,
+shows its own past frames, made the new way.
+
+## When observations are sent
+
+- **Only within an episode.** `start` begins one; it must carry
+  `episode_attempt_id` in its metadata, or the node stops. `stop`, `intervene`
+  and `quit` end it.
+- **Only with the `config` of that Start**: the one whose `episode_attempt_id`
+  equals the command's. Which of the two arrives first does not matter. A task
+  change (`task_prompt` with another `episode_attempt_id`, without a Start)
+  gives the observations the new id and keeps the selection.
+- **Only once every configured arm has answered the Start**: reported `started`
+  or `aligned` with the Start's `episode_attempt_id`. When they all have, the
+  samples taken so far are dropped, so the first observation shows none from
+  the startup trajectory.
+- **Only once both arms and every camera sent have a sample** taken since then.
+  Cameras not sent are neither waited for nor decoded.
+
+Within those limits, an observation is sent as soon as every camera sent has a
+frame that came after the last observation. The `tick` sends one when no new
+frames have since the tick before: when a camera brings none, or when no camera
+is sent. Connect it to a Dora timer at the cameras' rate.
+
+A camera sent that has brought no new frame for a second while observations are
+due is reported once in the log: its last frame keeps being sent, or, when it
+has brought none since the samples were dropped, nothing is sent until it
+does. Its next frame is reported too.
+
+Start, Stop and the arms all becoming ready drop the samples and restart the
+observation count.
+
+## History and times
+
+The observer keeps each input's recent samples by source time, back to the
+oldest row asked for plus 100 ms. An observation's time is the observer's clock
+when it began building it. Each row asks for that time plus its offset, and
+every camera sent and every arm shows its sample whose source time is nearest
+to it; rows from before the samples began show the first one.
+
+A frame of a camera sent is decoded, cut and resized in the decode threads as
+soon as it comes, and kept for every row that shows it, so each frame is
+decoded once. The observer keeps the memory an observation frees, up to 64 MB a heap,
+for the next one.
+
+The observer's clock and the source times must be the same clock: the nodes run
+on one machine.
+
+The source time of a sample is computed by `source_time.py`, which is
+byte-identical in `dora-openarm-dataset-recorder`: a camera frame uses the
+message `timestamp`; a joint state uses `observation_timestamp` when the first
+arm sample of the process carries it, otherwise `timestamp`, and a later sample
+without the selected field is an error. Time values that Dora delivers as
+`datetime` are converted to nanoseconds, rounding up. When observer and
+recorder are wired to the same outputs, a source time equals the timestamp
+(and camera file name) the recorder stores for that sample.
 
 ## The `observation` output
 
@@ -111,15 +170,6 @@ Rows of `states`:
 | `state` | struct of lists | Every field of the arm's state but `bus`, with the arm's own names and types (`qpos`, `qvel`, `qtorque`, `tmos`, `trotor`, `motor_status`): the right arm's values followed by the left arm's |
 | `source_timestamp_ns` | struct of int64, one per arm (`right`, `left`) | Source time of each arm's sample |
 
-The observer keeps each input's recent samples by source time, back to the
-oldest row asked for (plus 100 ms). For each row, every camera sent and every
-arm shows its sample whose source time is nearest to the row's time; rows from
-before the history began show the input's first sample. A frame of a camera
-sent is decoded, cut and resized in the decode threads as soon as it comes,
-so an observation mostly finds its frames ready; it is kept for every row that shows
-it, so each frame is decoded once. The observer's clock and the source
-times must be the same clock: the nodes run on one machine.
-
 The tensor columns need pyarrow 12 or newer on both ends. Dora keeps the tensor
 type because the columns are nested in the `images` struct.
 
@@ -127,8 +177,8 @@ type because the columns are nested in the `images` struct.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `timestamp` | int (ns) | The observation's time: the observer clock when it began building it (on the last new frame, or on the tick), before decoding. Equals the last row's `timestamp_ns` in both tables. |
-| `episode_number` | int | From the Start command / task prompt |
+| `timestamp` | int (ns) | The observation's time: the observer's clock when it began building it, before decoding. Equals the last row's `timestamp_ns` in both tables. |
+| `episode_number` | int | From the Start command or the task prompt |
 | `episode_attempt_id` | str | From the Start command; a task change without a Start replaces it |
 | `<camera>.encoding` | str | `rgb8`, for each camera sent |
 | `state_parts` | list of str | The arms the state lists are made of, in order: `["right", "left"]` |
@@ -136,26 +186,16 @@ type because the columns are nested in the `images` struct.
 | `image_history_dt_ns` | list of int | The selection in force, echoed |
 | `state_history_dt_ns` | list of int | The selection in force, echoed |
 
-Row times and the observation's time are observer clock times in Unix
-nanoseconds. Source times say when each sample was produced.
-
-The source time is computed by `source_time.py`, which is byte-identical in
-`dora-openarm-dataset-recorder`: a camera frame uses the message `timestamp`;
-a joint state uses `observation_timestamp` when the first arm sample of the
-process carries it, otherwise `timestamp`, and a later sample without the
-selected field is an error. Time values that Dora delivers as `datetime` are
-converted to nanoseconds, rounding up. When observer and recorder are wired to
-the same outputs, a source time equals the timestamp (and camera file name)
-the recorder stores for that sample.
+Times are Unix nanoseconds.
 
 ## Ending
 
-The `command` input accepts `quit` to end the observer and close its observation
-output, including while waiting for Start or arm readiness. Dora `STOP` also ends
-the loop. Both paths wait for the JPEG worker pool to finish. `stop` and
-`intervene` clear the episode but keep the node available for another Start.
-The tick input can therefore connect directly to a Dora timer, and consumers
-can subscribe directly to `observer/observation` without a quit relay.
+`quit` ends the observer and closes its observation output, also while waiting
+for a Start or for the arms. Dora `STOP` ends the loop too. Both wait for the
+decode threads to finish. `stop` and `intervene` end the episode but keep the
+node available for another Start. The tick input can therefore connect
+directly to a Dora timer, and consumers can subscribe directly to
+`observer/observation` without a quit relay.
 
 ## License
 

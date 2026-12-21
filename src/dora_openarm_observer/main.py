@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Node that keeps the arms' and cameras' recent samples and sends observations on every tick."""
+"""Dora node that keeps the arms' and cameras' recent samples and sends observations.
+
+An observation goes out as soon as every camera sent has a new frame, or on
+the tick when none has; each of its rows shows every input's sample nearest
+to the time the row asks for.
+"""
 
 from bisect import bisect_left, insort
 from collections import deque
@@ -155,15 +160,12 @@ def _source_times(chosen):
     )
 
 
-def _images_table(buffers, targets, cameras, resize, decode_pool):
-    """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
+def _make_images(chosen, resize, decode_pool):
+    """Give every chosen frame its image, made with the camera's current resize.
 
-    A row's `timestamp_ns` is the time it asks for; each camera shows its frame
-    nearest to that time. A frame is decoded, cut and resized once, mostly as
-    soon as it came, and kept with the sample. Each camera column is a
-    fixed-shape tensor `[height, width, 3]` uint8.
+    A decode started when the frame came is waited for; a frame not decoded
+    yet, or decoded for another resize, is decoded now, all in parallel.
     """
-    chosen = {name: _nearest(buffers[name], targets) for name in cameras}
     todo = {}
     for name, samples in chosen.items():
         for sample in samples:
@@ -174,7 +176,7 @@ def _images_table(buffers, targets, cameras, resize, decode_pool):
                     sample.image, sample.made_with = future.result(), made_with
             if sample.image is None or sample.made_with != resize.get(name):
                 todo[id(sample)] = (name, sample)
-    futures = [
+    started = [
         (
             sample,
             resize.get(name),
@@ -184,9 +186,20 @@ def _images_table(buffers, targets, cameras, resize, decode_pool):
         )
         for name, sample in todo.values()
     ]
-    for sample, made_with, future in futures:
+    for sample, made_with, future in started:
         sample.image, sample.made_with = future.result(), made_with
 
+
+def _images_table(buffers, targets, cameras, resize, decode_pool):
+    """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
+
+    A row's `timestamp_ns` is the time it asks for; each camera shows its frame
+    nearest to that time. A frame is decoded, cut and resized once, mostly as
+    soon as it came, and kept with the sample. Each camera column is a
+    fixed-shape tensor `[height, width, 3]` uint8.
+    """
+    chosen = {name: _nearest(buffers[name], targets) for name in cameras}
+    _make_images(chosen, resize, decode_pool)
     arrays = [pa.array(targets, type=pa.int64())]
     names = ["timestamp_ns"]
     for name, samples in chosen.items():
@@ -270,47 +283,49 @@ def _build_output(buffers, timestamp, chosen, cameras, arms, decode_pool, extra)
 
 
 def main():
-    """Keep the arms' and cameras' recent samples and send observations on every tick."""
+    """Keep the arms' and cameras' recent samples and send observations."""
     settings = config.load()
     keep_freed_memory()
     configured = tuple(side for side in ARMS if side in settings.arms)
-
     node = dora.Node()
-    # The recent samples of every input, oldest first, and the number of the
-    # next observation.
-    buffers = {name: deque() for name in _inputs(configured)}
-    observation_id = 0
-    available = tuple(name for name in CAMERA_ORDER if name in buffers)
-    arm_inputs = tuple(f"arm_{side}" for side in configured)
-
-    def sent(selection):
-        """Name the cameras an observation of `selection` holds."""
-        return available if selection.cameras is None else tuple(selection.cameras)
-
     source_time = SourceTime()
-    # What to send, from the `config` input, and the attempt it was sent for.
-    # Nothing is sent unless that is the attempt the last Start named.
-    chosen = chosen_attempt_id = None
-    started_attempt_id = None
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
         max_workers=settings.decode_workers,
         thread_name_prefix="observer-jpeg",
     )
+
+    # The recent samples of every input, oldest first.
+    buffers = {name: deque() for name in _inputs(configured)}
+    available = tuple(name for name in CAMERA_ORDER if name in buffers)
+    arm_inputs = tuple(f"arm_{side}" for side in configured)
+
+    # What to send, from the `config` input, and the attempt it was sent for.
+    # Nothing is sent unless that is the attempt the last Start named.
+    chosen = chosen_attempt_id = None
+    # The episode: its Start, its arms, and what is sent along.
+    started_attempt_id = None
     episode_active = False
     episode_number = 0
     episode_attempt_id = None
+    arm_status = dict.fromkeys(f"arm_{side}_status" for side in configured)
     last_phase_classifier_result = None
     last_task_prompt = None
-    arm_status = dict.fromkeys(f"arm_{side}_status" for side in configured)
+
+    # The number of the next observation; the newest frame of each camera
+    # when the last one was sent; whether new frames sent one since the last tick.
+    observation_id = 0
+    shown = {}
+    sent_since_tick = False
 
     # When each camera last brought a frame (monotonic clock), and the cameras
     # reported as silent until they bring one again.
     heard = {}
     silent = set()
 
-    # The newest frame of each camera when the last observation was sent.
-    shown = {}
+    def sent_cameras():
+        """Name the cameras the observations of the selection held show."""
+        return available if chosen.cameras is None else tuple(chosen.cameras)
 
     def restart():
         """Forget what was sampled: the next observation is the first of its history."""
@@ -324,13 +339,27 @@ def main():
         silent.clear()
 
     def keep(name, sample):
+        """Keep one input's sample, as far back as the selection's history asks."""
         window = 0 if chosen is None else chosen.window_ns
         _keep(buffers[name], sample, window + _WINDOW_MARGIN_NS)
 
-    def report_silent_cameras(cameras):
+    def may_send():
+        """Whether this episode's selection is held and every arm has answered its Start."""
+        return (
+            chosen is not None
+            and chosen_attempt_id == started_attempt_id
+            and episode_active
+            and all(status in READY_STATUSES for status in arm_status.values())
+        )
+
+    def has_samples():
+        """Whether both arms and every camera sent have a sample taken since the last clear."""
+        return all(buffers[name] for name in (*arm_inputs, *sent_cameras()))
+
+    def report_silent_cameras():
         """Warn once about each camera sent that has brought no frame for a while."""
         now = time.monotonic_ns()
-        for name in cameras:
+        for name in sent_cameras():
             quiet_ms = (now - heard.get(name, now)) // 1_000_000
             if name in silent or quiet_ms * 1_000_000 < CAMERA_SILENCE_NS:
                 continue
@@ -348,20 +377,8 @@ def main():
                     flush=True,
                 )
 
-    def may_send():
-        """Whether this episode's selection is held and every arm has answered its Start."""
-        return (
-            chosen is not None
-            and chosen_attempt_id == started_attempt_id
-            and episode_active
-            and all(status in READY_STATUSES for status in arm_status.values())
-        )
-
-    def has_samples():
-        """Whether both arms and every camera sent have a sample taken since the last clear."""
-        return all(buffers[name] for name in (*arm_inputs, *sent(chosen)))
-
     def send_observation():
+        """Build one observation from the samples kept and send it."""
         nonlocal observation_id
         # The observation's time: taken before decoding, so that what follows
         # counts as delay after it. Each row asks for this time plus its
@@ -374,7 +391,7 @@ def main():
             buffers,
             timestamp,
             chosen,
-            sent(chosen),
+            sent_cameras(),
             configured,
             decode_pool,
             {
@@ -393,47 +410,36 @@ def main():
             if buffers[name]:
                 shown[name] = buffers[name][-1].source_timestamp
 
-    # Whether new frames brought out an observation since the last tick.
-    sent_since_tick = False
-
     try:
         for event in node:
             if event["type"] == "STOP":
                 break
             if event["type"] != "INPUT":
                 continue
-
-            # Main process
             event_id = event["id"]
+
             if event_id == "tick":
                 # Nothing is sent without the selection for this episode,
                 # outside an episode, or before every arm is ready.
                 if not may_send():
                     continue
-                report_silent_cameras(sent(chosen))
+                report_silent_cameras()
                 if sent_since_tick:
-                    # New frames brought one out since the last tick.
+                    # New frames sent one since the last tick.
                     sent_since_tick = False
-                    continue
-                # Otherwise the tick does, if every input has a sample.
-                if has_samples():
+                elif has_samples():
                     send_observation()
 
             elif event_id == "config":
-                # Takes effect with the next tick. Every camera's frames are
-                # kept as they came, so a camera newly sent, or cut and resized
-                # otherwise, shows its own past frames, made the new way.
+                # Takes effect with the next observation. Every camera's frames
+                # are kept as they came, so a camera newly sent, or cut and
+                # resized otherwise, shows its own past frames, made the new way.
                 chosen = config.selection(event["value"], available)
                 chosen_attempt_id = event["metadata"].get("episode_attempt_id")
 
             elif event_id == "command":
                 command = event["value"][0].as_py()
                 if command in START_COMMANDS:
-                    episode_active = True
-                    arm_status = dict.fromkeys(arm_status)
-                    episode_number = int(
-                        event["metadata"].get("episode_number", episode_number)
-                    )
                     episode_attempt_id = event["metadata"].get("episode_attempt_id")
                     if (
                         not isinstance(episode_attempt_id, str)
@@ -442,6 +448,11 @@ def main():
                         raise RuntimeError(
                             "A start command needs episode_attempt_id in its metadata"
                         )
+                    episode_active = True
+                    arm_status = dict.fromkeys(arm_status)
+                    episode_number = int(
+                        event["metadata"].get("episode_number", episode_number)
+                    )
                     # A task change gives the observations another attempt id
                     # without a Start; the selection stays that of this Start.
                     started_attempt_id = episode_attempt_id
@@ -471,10 +482,13 @@ def main():
                 if not was_ready and all(
                     value in READY_STATUSES for value in arm_status.values()
                 ):
-                    # Start with fresh images/state, not samples from the startup trajectory.
+                    # Start with fresh images and state, not samples from the
+                    # startup trajectory.
                     restart()
+
             elif event_id == "phase_classifier_result":
                 last_phase_classifier_result = event["value"]
+
             elif event_id == "task_prompt":
                 last_task_prompt = event["value"][0].as_py()
                 episode_number = int(
@@ -483,10 +497,12 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
+
             elif event_id not in buffers:
                 # A sample of an arm this observer is not set up for: its wires
                 # may still be there, its state and wrist camera are not taken.
                 pass
+
             elif event_id in ("arm_right", "arm_left"):
                 # Source times follow the recorder's rule (see source_time.py),
                 # evaluated for every sample as the recorder does.
@@ -497,33 +513,36 @@ def main():
                         source_time.joint_state(event_id, event["metadata"]),
                     ),
                 )
+
             elif event_id in CAMERA_ORDER:
                 sample = _Sample(event["value"], source_time.camera(event["metadata"]))
                 keep(event_id, sample)
-                if episode_active and chosen is not None and event_id in sent(chosen):
-                    # Decoded in the background, ready by the time it is shown.
-                    resize = chosen.resize_by_camera.get(event_id)
-                    sample.decoding = (
-                        resize,
-                        decode_pool.submit(
-                            _decode_camera, event_id, sample.value.to_numpy(), resize
-                        ),
-                    )
                 heard[event_id] = time.monotonic_ns()
                 if event_id in silent:
                     silent.discard(event_id)
                     print(f"{event_id} brings frames again", flush=True)
+                if not (episode_active and chosen is not None):
+                    continue
+                if event_id not in sent_cameras():
+                    continue
+                # Decoded in the background, ready by the time it is shown.
+                resize = chosen.resize_by_camera.get(event_id)
+                sample.decoding = (
+                    resize,
+                    decode_pool.submit(
+                        _decode_camera, event_id, sample.value.to_numpy(), resize
+                    ),
+                )
                 if (
                     may_send()
-                    and event_id in sent(chosen)
                     and has_samples()
                     and all(
                         buffers[name][-1].source_timestamp > shown.get(name, -1)
-                        for name in sent(chosen)
+                        for name in sent_cameras()
                     )
                 ):
-                    # Every camera sent has a frame the last observation did
-                    # not show: send now rather than at the next tick.
+                    # Every camera sent has a frame that came after the last
+                    # observation: send now rather than at the next tick.
                     send_observation()
                     sent_since_tick = True
     finally:
