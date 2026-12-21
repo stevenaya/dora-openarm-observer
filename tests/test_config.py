@@ -101,6 +101,7 @@ def message(**changes):
                 "cameras": None,
                 "image_history_dt_ns": [-33_333_333, 0],
                 "state_history_dt_ns": [0],
+                "resize": [],
                 **changes,
             }
         ]
@@ -118,6 +119,42 @@ def test_config_message_selects_cameras_and_history():
         CAMERAS,
     )
     assert chosen.cameras == ["camera_ceiling"] and chosen.window_ns == 33_333_333
+
+
+HEAD = {
+    "camera": "camera_head_left",
+    "source": [1280, 720],
+    "crop": [23, 0, 1257, 720],
+    "size": [384, 224],
+    "interpolation": "area",
+}
+
+
+def test_config_message_says_how_cameras_are_resized():
+    chosen = config.selection(message(resize=[HEAD]), CAMERAS)
+    resize = chosen.resize_by_camera["camera_head_left"]
+    assert (resize.source, resize.crop, resize.size) == (
+        [1280, 720],
+        [23, 0, 1257, 720],
+        [384, 224],
+    )
+    assert resize.interpolation == "area"
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"resize": [{**HEAD, "crop": [0, 0, 1281, 720]}]}, "within the 1280x720"),
+        ({"resize": [{**HEAD, "interpolation": "cubic"}]}, "interpolation"),
+        ({"resize": [{**HEAD, "size": [384, 224, 3]}]}, "width, height"),
+        ({"resize": [HEAD, HEAD]}, "once"),
+        ({"resize": [{**HEAD, "camera": "camera_floor"}]}, "not sent"),
+        ({"cameras": ["camera_ceiling"], "resize": [HEAD]}, "not sent"),
+    ],
+)
+def test_config_message_resize_is_checked(changes, match):
+    with pytest.raises(config.ConfigError, match=match):
+        config.selection(message(**changes), CAMERAS)
 
 
 @pytest.mark.parametrize(

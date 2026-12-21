@@ -47,6 +47,15 @@ selection: a later message replaces the earlier one.
 | `cameras` | list<string>, nullable | The cameras to send. `null`: all of them. `[]`: none. |
 | `image_history_dt_ns` | list<int64> | When each image row is taken, in nanoseconds relative to the observation |
 | `state_history_dt_ns` | list<int64> | The same for the state rows |
+| `resize` | list<struct> | The cameras whose images are cut and resized before they are sent; `[]`: none |
+
+Each `resize` entry is `{camera: string, source: list<int64>, crop:
+list<int64>, size: list<int64>, interpolation: string}`. Every frame of that
+camera must be `source` pixels (width, height); a frame of another size stops
+the node. `crop` (x0, y0, x1, y1 in source pixels) is cut out and resized to
+`size` (width, height) with OpenCV's `INTER_AREA` (`"area"`) or `INTER_LINEAR`
+(`"linear"`), in the decode threads, once per tick. The camera must be one that
+is sent. The policy node takes these entries from the model card unchanged.
 
 Each history list is strictly increasing and ends with `0`: rows run **oldest
 to newest, the last row is the current sample**. The message is checked like a
@@ -59,9 +68,10 @@ or a camera this observer does not have stops the node.
   from the selection of the one before. A task change without a Start keeps
   the selection.
 - A later `config` takes effect with the next tick. The snapshots already taken
-  are kept, so a longer history is filled from them as far as they reach.
+  are kept, so a longer history is filled from them as far as they reach;
+  when its `resize` differs from the one before, the history starts over.
 - Every camera is decoded and kept on every tick; `cameras` only selects what
-  is sent. Images are sent as the cameras deliver them, never resized.
+  is sent. A camera without a `resize` entry is sent as it delivers its images.
 
 ## The `observation` output
 
@@ -80,7 +90,7 @@ Rows of `images`:
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `timestamp_ns` | int64 | Observer clock time of the snapshot the row comes from |
-| `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image; one column per camera sent. The shape is part of the type and the pixels are read without a copy. |
+| `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image, cut and resized when `resize` names the camera; one column per camera sent. The shape is part of the type and the pixels are read without a copy. |
 | `source_timestamp_ns` | struct of int64, one per camera | Source time of each image; absent when no camera is sent |
 
 Rows of `states`:
