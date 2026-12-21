@@ -75,8 +75,8 @@ def jpeg(image):
 
 
 def camera(value):
-    """Encode a 3x2 frame of one grey value."""
-    return jpeg(np.full((2, 3, 3), value, dtype=np.uint8))
+    """Encode a 3x2 frame of one grey value (``value`` modulo 256)."""
+    return jpeg(np.full((2, 3, 3), value % 256, dtype=np.uint8))
 
 
 def arm(value, joints=8):

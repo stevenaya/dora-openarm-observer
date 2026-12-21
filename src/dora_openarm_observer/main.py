@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Node that samples the arms and cameras on every tick and sends observations."""
+"""Node that keeps the arms' and cameras' recent samples and sends observations on every tick."""
 
+from bisect import bisect_left, insort
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -39,26 +40,24 @@ CAMERA_ORDER = (
 )
 ARMS = ("right", "left")
 INTERPOLATION = {"area": cv2.INTER_AREA, "linear": cv2.INTER_LINEAR}
-# Snapshots are kept this much longer than the oldest row asked for.
+# Samples are kept this much longer than the oldest row asked for.
 _WINDOW_MARGIN_NS = 100_000_000
 # A camera sent that brings no new frame for this long is reported, once.
 CAMERA_SILENCE_NS = 1_000_000_000
 
 
-@dataclass(frozen=True)
-class _Snapshot:
-    """Everything sampled on one tick: the arms and the cameras being sent."""
+@dataclass
+class _Sample:
+    """One message of an input, as it came, and what has been made of it."""
 
-    timestamp: int
-    # State field -> its values, right arm first, then left.
-    state: dict[str, pa.Array]
-    # The arms the state is made of, with the number of joints of each.
-    parts: dict[str, int]
-    # Camera -> its image as sent. A camera taken out of the history is
-    # removed here; snapshots from before a camera was added do not have it.
-    cameras: dict[str, np.ndarray]
-    # Source time (ns) of the sample each camera and each arm contributed.
-    source_timestamps: dict[str, int]
+    value: pa.Array
+    # When it was taken, in ns (see source_time.py).
+    source_timestamp: int
+    # A camera's image as sent, once decoded, and the resize it was made with.
+    image: np.ndarray | None = None
+    made_with: object = None
+    # An arm's state fields, once read.
+    state: dict | None = None
 
 
 def _inputs(arms):
@@ -111,53 +110,30 @@ def _decode_camera(name, encoded, resize):
     )
 
 
-def _build_snapshot(latest, timestamp, decode_pool, cameras, resize):
-    """Decode the latest sample of both arms and of the cameras sent into one snapshot.
+def _keep(samples, sample, keep_ns):
+    """Add ``sample`` in source-time order; drop those too old to be asked for, but the newest."""
+    if samples and sample.source_timestamp < samples[-1].source_timestamp:
+        insort(samples, sample, key=lambda item: item.source_timestamp)
+    else:
+        samples.append(sample)
+    newest = samples[-1].source_timestamp
+    while len(samples) > 1 and samples[0].source_timestamp < newest - keep_ns:
+        samples.popleft()
 
-    `latest` maps each input to its sample: the Arrow `value` (an arm's
-    length-one state struct, or a camera's JPEG bytes as a flat uint8 array)
-    and its `source_timestamp` in ns. `cameras` are the cameras sent; `resize`
-    maps a camera to how its image is cut and resized.
 
-    JPEG decode is submitted to the persistent executor before results are
-    consumed in canonical camera order.
+def _nearest(samples, targets):
+    """For each target time, the sample whose source time is nearest to it.
+
+    Before the first sample, that is the first: the rows before the history
+    began show its first sample.
     """
-    arms, parts, source_timestamps = {}, {}, {}
-    for side in ARMS:
-        if f"arm_{side}" in latest:
-            sample = latest[f"arm_{side}"]
-            arms[side] = _arm_state(sample["value"])
-            parts[side] = len(arms[side]["qpos"])
-            source_timestamps[side] = sample["source_timestamp"]
-    fields = list(next(iter(arms.values())))
-    if any(list(state) != fields for state in arms.values()):
-        raise ValueError("The arms report different state fields")
-    state = {
-        name: pa.concat_arrays([arms[side][name] for side in arms]) for name in fields
-    }
-
-    camera_names = tuple(cameras)
-    for name in camera_names:
-        source_timestamps[name] = latest[name]["source_timestamp"]
-    futures = {
-        name: decode_pool.submit(
-            _decode_camera,
-            name,
-            latest[name]["value"].to_numpy(),
-            resize.get(name),
-        )
-        for name in camera_names
-    }
-
-    cameras = {name: futures[name].result() for name in camera_names}
-
-    return _Snapshot(
-        timestamp=timestamp,
-        state=state,
-        parts=parts,
-        cameras=cameras,
-        source_timestamps=source_timestamps,
-    )
+    times = [sample.source_timestamp for sample in samples]
+    chosen = []
+    for target in targets:
+        index = bisect_left(times, target)
+        candidates = [i for i in (index - 1, index) if 0 <= i < len(times)]
+        chosen.append(samples[min(candidates, key=lambda i: abs(times[i] - target))])
+    return chosen
 
 
 def _table(rows):
@@ -165,108 +141,118 @@ def _table(rows):
     return pa.ListArray.from_arrays(pa.array([0, len(rows)], type=pa.int32()), rows)
 
 
-def _times(snapshots, streams):
+def _source_times(chosen):
     """Per-row source times as one struct of int64 per stream."""
     return pa.StructArray.from_arrays(
         [
-            pa.array(
-                [snapshot.source_timestamps[stream] for snapshot in snapshots],
-                type=pa.int64(),
-            )
-            for stream in streams
+            pa.array([sample.source_timestamp for sample in samples], type=pa.int64())
+            for samples in chosen.values()
         ],
-        names=list(streams),
+        names=list(chosen),
     )
 
 
-def _camera_rows(history, rows, name):
-    """Each row's snapshot for one camera: the row's own, or else the oldest that has it.
-
-    A camera added to the history later than a row's snapshot fills that row
-    with its first image.
-    """
-    first = next(snapshot for snapshot in history if name in snapshot.cameras)
-    return [snapshot if name in snapshot.cameras else first for snapshot in rows]
-
-
-def _images_table(history, rows, cameras):
+def _images_table(buffers, targets, cameras, resize, decode_pool):
     """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
 
-    Each camera column is a fixed-shape tensor `[height, width, 3]` uint8, so a
-    reader gets the shape with the data and the bytes without a copy.
+    A row's `timestamp_ns` is the time it asks for; each camera shows its frame
+    nearest to that time. A frame is decoded, cut and resized once, when it is
+    first shown, and kept with the sample. Each camera column is a fixed-shape
+    tensor `[height, width, 3]` uint8.
     """
-    arrays = [pa.array([snapshot.timestamp for snapshot in rows], type=pa.int64())]
+    chosen = {name: _nearest(buffers[name], targets) for name in cameras}
+    todo = {}
+    for name, samples in chosen.items():
+        for sample in samples:
+            if sample.image is None or sample.made_with != resize.get(name):
+                todo[id(sample)] = (name, sample)
+    futures = [
+        (
+            sample,
+            resize.get(name),
+            decode_pool.submit(
+                _decode_camera, name, sample.value.to_numpy(), resize.get(name)
+            ),
+        )
+        for name, sample in todo.values()
+    ]
+    for sample, made_with, future in futures:
+        sample.image, sample.made_with = future.result(), made_with
+
+    arrays = [pa.array(targets, type=pa.int64())]
     names = ["timestamp_ns"]
-    times = []
-    for name in cameras:
-        sources = _camera_rows(history, rows, name)
-        images = np.stack([snapshot.cameras[name] for snapshot in sources])
+    for name, samples in chosen.items():
+        images = np.stack([sample.image for sample in samples])
         arrays.append(pa.FixedShapeTensorArray.from_numpy_ndarray(images))
         names.append(name)
-        times.append(_times(sources, (name,)).field(name))
     if cameras:
-        arrays.append(pa.StructArray.from_arrays(times, list(cameras)))
+        arrays.append(_source_times(chosen))
         names.append("source_timestamp_ns")
     return _table(pa.StructArray.from_arrays(arrays, names))
 
 
-def _states_table(snapshots):
-    """Rows of `{timestamp_ns, state, source_timestamp_ns}`, oldest first.
+def _states_table(buffers, targets, arms):
+    """Rows of `{timestamp_ns, state, source_timestamp_ns}`, oldest first, and the parts.
 
-    `state` has the arm's own fields, each a list with the right arm's values
-    followed by the left arm's.
+    Each arm gives its sample nearest to the row's time. `state` has the arm's
+    own fields, each a list with the right arm's values followed by the left
+    arm's.
     """
+    chosen = {side: _nearest(buffers[f"arm_{side}"], targets) for side in arms}
+    for samples in chosen.values():
+        for sample in samples:
+            if sample.state is None:
+                sample.state = _arm_state(sample.value)
+    fields = list(chosen[arms[0]][-1].state)
+    if any(list(samples[-1].state) != fields for samples in chosen.values()):
+        raise ValueError("The arms report different state fields")
     columns = []
-    fields = list(snapshots[-1].state)
-    for name in fields:
-        values = [snapshot.state[name] for snapshot in snapshots]
+    for field in fields:
+        values = [
+            pa.concat_arrays([chosen[side][row].state[field] for side in arms])
+            for row in range(len(targets))
+        ]
         offsets = np.cumsum([0] + [len(value) for value in values], dtype=np.int32)
         columns.append(
             pa.ListArray.from_arrays(pa.array(offsets), pa.concat_arrays(values))
         )
-    return _table(
+    parts = {side: len(chosen[side][-1].state["qpos"]) for side in arms}
+    table = _table(
         pa.StructArray.from_arrays(
             [
-                pa.array(
-                    [snapshot.timestamp for snapshot in snapshots], type=pa.int64()
-                ),
+                pa.array(targets, type=pa.int64()),
                 pa.StructArray.from_arrays(columns, fields),
-                _times(snapshots, tuple(snapshots[-1].parts)),
+                _source_times(chosen),
             ],
             ["timestamp_ns", "state", "source_timestamp_ns"],
         )
     )
+    return table, parts
 
 
-def _select(history, latest_timestamp, history_dt_ns):
-    """Select the nearest snapshot for every row; startup pads with the episode's first."""
-    return [
-        min(history, key=lambda item: abs(item.timestamp - (latest_timestamp + dt)))
-        for dt in history_dt_ns
-    ]
-
-
-def _build_output(history, chosen, cameras, extra):
-    """Assemble one observation: its single-row value and the metadata that goes with it.
+def _build_output(buffers, timestamp, chosen, cameras, arms, decode_pool, extra):
+    """Assemble one observation at ``timestamp``: its single-row value and its metadata.
 
     `extra` holds the fields that exist once per observation (`id`,
     `task_prompt`, `phase_classifier_result`), each a length-one array.
     """
-    latest = history[-1]
-    images = _select(history, latest.timestamp, chosen.image_history_dt_ns)
-    states = _select(history, latest.timestamp, chosen.state_history_dt_ns)
+    images = _images_table(
+        buffers,
+        [timestamp + dt for dt in chosen.image_history_dt_ns],
+        cameras,
+        chosen.resize_by_camera,
+        decode_pool,
+    )
+    states, parts = _states_table(
+        buffers, [timestamp + dt for dt in chosen.state_history_dt_ns], arms
+    )
     value = pa.StructArray.from_arrays(
-        [
-            *extra.values(),
-            _images_table(history, images, cameras),
-            _states_table(states),
-        ],
-        [*extra, "images", "states"],
+        [*extra.values(), images, states], [*extra, "images", "states"]
     )
     metadata = {
-        "timestamp": latest.timestamp,
-        "state_parts": list(latest.parts),
-        "state_part_sizes": list(latest.parts.values()),
+        "timestamp": timestamp,
+        "state_parts": list(parts),
+        "state_part_sizes": list(parts.values()),
         "image_history_dt_ns": list(chosen.image_history_dt_ns),
         "state_history_dt_ns": list(chosen.state_history_dt_ns),
     }
@@ -276,23 +262,23 @@ def _build_output(history, chosen, cameras, extra):
 
 
 def main():
-    """Sample the arms and cameras on every tick and send observations."""
+    """Keep the arms' and cameras' recent samples and send observations on every tick."""
     settings = config.load()
-    arms = settings.arms
+    configured = tuple(side for side in ARMS if side in settings.arms)
 
     node = dora.Node()
-    # The latest sample of every input, and the number of the next observation.
-    latest = dict.fromkeys(_inputs(arms))
+    # The recent samples of every input, oldest first, and the number of the
+    # next observation.
+    buffers = {name: deque() for name in _inputs(configured)}
     observation_id = 0
-    available = tuple(name for name in CAMERA_ORDER if name in latest)
-    arm_inputs = tuple(f"arm_{side}" for side in ARMS if side in arms)
+    available = tuple(name for name in CAMERA_ORDER if name in buffers)
+    arm_inputs = tuple(f"arm_{side}" for side in configured)
 
     def sent(selection):
         """Name the cameras an observation of `selection` holds."""
         return available if selection.cameras is None else tuple(selection.cameras)
 
     source_time = SourceTime()
-    policy_history = deque()
     # What to send, from the `config` input, and the attempt it was sent for.
     # Nothing is sent unless that is the attempt the last Start named.
     chosen = chosen_attempt_id = None
@@ -307,7 +293,7 @@ def main():
     episode_attempt_id = None
     last_phase_classifier_result = None
     last_task_prompt = None
-    arm_status = dict.fromkeys(f"arm_{side}_status" for side in arms)
+    arm_status = dict.fromkeys(f"arm_{side}_status" for side in configured)
 
     # When each camera last brought a frame (monotonic clock), and the cameras
     # reported as silent until they bring one again.
@@ -317,12 +303,16 @@ def main():
     def restart():
         """Forget what was sampled: the next observation is the first of its history."""
         nonlocal observation_id
-        policy_history.clear()
-        latest.update(dict.fromkeys(latest))
+        for samples in buffers.values():
+            samples.clear()
         observation_id = 0
         # A new sample is expected from now on.
-        heard.update(dict.fromkeys(latest, time.monotonic_ns()))
+        heard.update(dict.fromkeys(buffers, time.monotonic_ns()))
         silent.clear()
+
+    def keep(name, sample):
+        window = 0 if chosen is None else chosen.window_ns
+        _keep(buffers[name], sample, window + _WINDOW_MARGIN_NS)
 
     def report_silent_cameras(cameras):
         """Warn once about each camera sent that has brought no frame for a while."""
@@ -332,7 +322,7 @@ def main():
             if name in silent or quiet_ms * 1_000_000 < CAMERA_SILENCE_NS:
                 continue
             silent.add(name)
-            if latest[name] is None:
+            if not buffers[name]:
                 print(
                     f"WARNING: {name} has brought no frame for {quiet_ms} ms; "
                     "no observation is sent until it does",
@@ -367,26 +357,15 @@ def main():
                     # outside an episode, or before every arm is ready.
                     continue
                 report_silent_cameras(sent(chosen))
-                if any(latest[name] is None for name in (*arm_inputs, *sent(chosen))):
+                if any(not buffers[name] for name in (*arm_inputs, *sent(chosen))):
                     # Nor before both arms and every camera sent have a sample
                     # taken since.
                     continue
 
                 # The observation's time: taken before decoding, so that what
-                # follows counts as delay after it.
+                # follows counts as delay after it. Each row asks for this time
+                # plus its offset; every input shows its sample nearest to that.
                 timestamp = time.time_ns()
-                policy_history.append(
-                    _build_snapshot(
-                        latest,
-                        timestamp,
-                        decode_pool,
-                        sent(chosen),
-                        chosen.resize_by_camera,
-                    )
-                )
-                oldest = timestamp - chosen.window_ns - _WINDOW_MARGIN_NS
-                while policy_history[0].timestamp < oldest:
-                    policy_history.popleft()
 
                 phase = last_phase_classifier_result
                 if phase is not None and len(phase) != 1:
@@ -394,9 +373,12 @@ def main():
                         "Phase classifier result must contain exactly one row"
                     )
                 output, metadata = _build_output(
-                    policy_history,
+                    buffers,
+                    timestamp,
                     chosen,
                     sent(chosen),
+                    configured,
+                    decode_pool,
                     {
                         "id": pa.array([observation_id], type=pa.int64()),
                         "task_prompt": pa.array([last_task_prompt], type=pa.string()),
@@ -411,23 +393,10 @@ def main():
                 observation_id += 1
 
             elif event_id == "config":
-                # Takes effect with the next tick. The snapshots already taken
-                # stay; a camera no longer sent, or now cut or resized
-                # otherwise, is taken out of them.
-                previous = chosen
+                # Takes effect with the next tick. Every camera's frames are
+                # kept as they came, so a camera newly sent, or cut and resized
+                # otherwise, shows its own past frames, made the new way.
                 chosen = config.selection(event["value"], available)
-                if previous is not None:
-                    before, after = previous.resize_by_camera, chosen.resize_by_camera
-                    dropped = [
-                        name
-                        for name in sent(previous)
-                        if name not in sent(chosen)
-                        or before.get(name) != after.get(name)
-                    ]
-                    for snapshot in policy_history:
-                        for name in dropped:
-                            snapshot.cameras.pop(name, None)
-                            snapshot.source_timestamps.pop(name, None)
                 chosen_attempt_id = event["metadata"].get("episode_attempt_id")
 
             elif event_id == "command":
@@ -487,24 +456,25 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
-            elif event_id not in latest:
+            elif event_id not in buffers:
                 # A sample of an arm this observer is not set up for: its wires
                 # may still be there, its state and wrist camera are not taken.
                 pass
             elif event_id in ("arm_right", "arm_left"):
                 # Source times follow the recorder's rule (see source_time.py),
                 # evaluated for every sample as the recorder does.
-                latest[event_id] = {
-                    "value": event["value"],
-                    "source_timestamp": source_time.joint_state(
-                        event_id, event["metadata"]
+                keep(
+                    event_id,
+                    _Sample(
+                        event["value"],
+                        source_time.joint_state(event_id, event["metadata"]),
                     ),
-                }
+                )
             elif event_id in CAMERA_ORDER:
-                latest[event_id] = {
-                    "value": event["value"],
-                    "source_timestamp": source_time.camera(event["metadata"]),
-                }
+                keep(
+                    event_id,
+                    _Sample(event["value"], source_time.camera(event["metadata"])),
+                )
                 heard[event_id] = time.monotonic_ns()
                 if event_id in silent:
                     silent.discard(event_id)

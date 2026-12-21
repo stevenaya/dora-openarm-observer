@@ -67,20 +67,16 @@ or a camera this observer does not have stops the node.
   arrives first does not matter, and no observation of an episode is built
   from the selection of the one before. A task change without a Start keeps
   the selection.
-- Only the cameras sent are waited for, decoded and kept in the history; a
-  camera not sent may deliver nothing at all. A camera sent that has brought
+- Only the cameras sent are waited for and decoded; a camera not sent may
+  deliver nothing at all. A camera sent that has brought
   no new frame for a second, while observations are due, is reported once in
   the log: its last frame keeps being sent, or, when it has brought none
   since the history was cleared, nothing is sent until it does. Its next frame
   is reported too. A camera without a `resize`
   entry is sent as it delivers its images.
-- A later `config` takes effect with the next tick. The snapshots already taken
-  are kept, so a longer history is filled from them as far as they reach. A
-  camera no longer sent, or sent with another `resize`, is taken out of them;
-  a camera added (again) has images from the next tick on, and the rows from
-  before its first image show that first image. The row's `timestamp_ns` stays
-  the time of its snapshot; the camera's `source_timestamp_ns` tells where its
-  image came from.
+- A later `config` takes effect with the next tick. Every input's samples
+  are kept as they came, so a camera newly sent, or cut and resized otherwise,
+  shows its own past frames, made the new way.
 
 ## The `observation` output
 
@@ -98,21 +94,25 @@ Rows of `images`:
 
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
-| `timestamp_ns` | int64 | Observer clock time of the snapshot the row comes from |
+| `timestamp_ns` | int64 | The time the row asks for: the observation's `timestamp` plus the row's `image_history_dt_ns` entry |
 | `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image, cut and resized when `resize` names the camera; one column per camera sent. The shape is part of the type and the pixels are read without a copy. |
-| `source_timestamp_ns` | struct of int64, one per camera | Source time of each image; absent when no camera is sent |
+| `source_timestamp_ns` | struct of int64, one per camera | Source time of the frame each camera shows; absent when no camera is sent |
 
 Rows of `states`:
 
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
-| `timestamp_ns` | int64 | Observer clock time of the snapshot the row comes from |
+| `timestamp_ns` | int64 | The time the row asks for, with `state_history_dt_ns` |
 | `state` | struct of lists | Every field of the arm's state but `bus`, with the arm's own names and types (`qpos`, `qvel`, `qtorque`, `tmos`, `trotor`, `motor_status`): the right arm's values followed by the left arm's |
 | `source_timestamp_ns` | struct of int64, one per arm (`right`, `left`) | Source time of each arm's sample |
 
-For each row the observer takes the snapshot nearest to `timestamp + dt`.
-Missing startup history uses the earliest snapshot of the current episode, so
-padded rows repeat.
+The observer keeps each input's recent samples by source time, back to the
+oldest row asked for (plus 100 ms). For each row, every camera sent and every
+arm shows its sample whose source time is nearest to the row's time; rows from
+before the history began show the input's first sample. A frame is decoded,
+cut and resized when it is first shown and kept for the rows that show it
+later, so each frame is decoded once. The observer's clock and the source
+times must be the same clock: the nodes run on one machine.
 
 The tensor columns need pyarrow 12 or newer on both ends. Dora keeps the tensor
 type because the columns are nested in the `images` struct.
@@ -130,8 +130,8 @@ type because the columns are nested in the `images` struct.
 | `image_history_dt_ns` | list of int | The selection in force, echoed |
 | `state_history_dt_ns` | list of int | The selection in force, echoed |
 
-Snapshot times are observer clock times in Unix nanoseconds. Source times say
-when each sample was produced.
+Row times and the observation's time are observer clock times in Unix
+nanoseconds. Source times say when each sample was produced.
 
 The source time is computed by `source_time.py`, which is byte-identical in
 `dora-openarm-dataset-recorder`: a camera frame uses the message `timestamp`;
