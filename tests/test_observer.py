@@ -54,6 +54,9 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         # dora-rs attaches the message send time to every event as a datetime.
         return day + datetime.timedelta(milliseconds=33 * index, microseconds=number)
 
+    def ns(index, number=0):
+        return math.ceil(frame_time(index, number).timestamp() * 1_000_000_000)
+
     identity = {"episode_attempt_id": "attempt", "episode_number": 4}
     script.add(
         "config",
@@ -71,14 +74,15 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
                 # The arm driver's snapshot time wins over the message time.
                 {
                     "timestamp": frame_time(index, 0),
-                    "observation_timestamp": 1_000 * index + offset,
+                    "observation_timestamp": ns(index) + offset,
                 },
             )
         for number, name in enumerate(observer.CAMERA_ORDER):
             script.add(name, camera(index), {"timestamp": frame_time(index, number)})
         script.add("tick")
 
-    ticks = [1_000_000_000 + index * FRAME_NS for index in range(3)]
+    # The observer ticks 5 ms after the frames of each round.
+    ticks = [ns(index) + 5_000_000 for index in range(3)]
     outputs = script.run(monkeypatch, ticks)
     value, metadata = outputs[-1]
 
@@ -102,7 +106,8 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         *observer.CAMERA_ORDER,
         "source_timestamp_ns",
     ]
-    assert images.field("timestamp_ns").to_pylist() == ticks[1:]
+    # A row's time is the one it asks for; each camera shows its nearest frame.
+    assert images.field("timestamp_ns").to_pylist() == [ticks[2] - FRAME_NS, ticks[2]]
     for number, name in enumerate(observer.CAMERA_ORDER):
         column = images.field(name)
         assert column.type == pa.fixed_shape_tensor(pa.uint8(), [2, 3, 3])
@@ -110,16 +115,20 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         assert np.abs(pixels[0].astype(int) - 1).max() <= 2  # JPEG is lossy
         assert np.abs(pixels[1].astype(int) - 2).max() <= 2
         assert images.field("source_timestamp_ns").field(name).to_pylist() == [
-            math.ceil(frame_time(index, number).timestamp() * 1_000_000_000)
-            for index in (1, 2)
+            ns(1, number),
+            ns(2, number),
         ]
 
     # States: their own history; every field of the arm but the CAN counters,
     # the right arm's values followed by the left arm's.
     states = rows(value, "states")
-    assert [row["timestamp_ns"] for row in states] == ticks
+    assert [row["timestamp_ns"] for row in states] == [
+        ticks[2] - 2 * FRAME_NS,
+        ticks[2] - FRAME_NS,
+        ticks[2],
+    ]
     assert [row["source_timestamp_ns"] for row in states] == [
-        {"right": 1_000 * index + 1, "left": 1_000 * index + 2} for index in range(3)
+        {"right": ns(index) + 1, "left": ns(index) + 2} for index in range(3)
     ]
     assert states[-1]["state"] == {
         "qpos": [2.0] * 16,
@@ -137,20 +146,30 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         "state_history_dt_ns": [-2 * FRAME_NS, -FRAME_NS, 0],
         **{f"{name}.encoding": "rgb8" for name in observer.CAMERA_ORDER},
     }
-    # The first observation pads the rows before the episode with its first snapshot.
-    first = outputs[0][0]
-    assert [row["timestamp_ns"] for row in rows(first, "states")] == [ticks[0]] * 3
+    # The rows of the first observation before the episode began show its first samples.
+    first = rows(outputs[0][0], "states")
+    assert [row["timestamp_ns"] for row in first] == [
+        ticks[0] - 2 * FRAME_NS,
+        ticks[0] - FRAME_NS,
+        ticks[0],
+    ]
+    assert [row["source_timestamp_ns"]["right"] for row in first] == [ns(0) + 1] * 3
 
-    # Each row is the snapshot nearest to the time it asks for.
+    # Each input shows its sample nearest to the time a row asks for.
     script = Script()
     script.add("config", selection(images=(-100, 0), states=(-260, -40, 0)), ATTEMPT)
     script.start()
-    for index in range(4):
-        script.samples(index)
+    for time in (1_000, 1_100, 1_200, 1_300):
+        script.samples(time)
     value = script.run(monkeypatch, ticks=[1_000, 1_100, 1_200, 1_300])[-1][0]
-    assert [row["timestamp_ns"] for row in rows(value, "images")] == [1_200, 1_300]
-    # 1040 lies nearest to 1000; 1260 nearest to 1300, the current snapshot.
+    assert source_times(value, "camera_ceiling") == [1_200, 1_300]
+    # 1040 lies nearest to 1000; 1260 nearest to 1300, the current sample.
     assert [row["timestamp_ns"] for row in rows(value, "states")] == [
+        1_040,
+        1_260,
+        1_300,
+    ]
+    assert [row["source_timestamp_ns"]["left"] for row in rows(value, "states")] == [
         1_000,
         1_300,
         1_300,
@@ -340,8 +359,10 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
     assert metadata["camera_wrist_right.encoding"] == "rgb8"
 
 
-def test_each_cameras_history_follows_the_config(monkeypatch):
+def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monkeypatch):
+    """Frames are kept as they came: a camera sent anew, or resized, shows its own past."""
     history = (-3 * FRAME_NS, -2 * FRAME_NS, -FRAME_NS, 0)
+    times = [FRAME_NS * index for index in range(1, 5)]
     script = Script()
 
     def config(cameras, resize=()):
@@ -355,37 +376,31 @@ def test_each_cameras_history_follows_the_config(monkeypatch):
 
     config(["camera_head_left", "camera_ceiling"])
     script.start()
-    script.samples(1)
+    script.samples(times[0])
     # The wrist camera is added; the ceiling is resized otherwise.
     config(["camera_head_left", "camera_ceiling", "camera_wrist_right"], [CEILING_UP])
-    script.samples(2)
+    script.samples(times[1])
     # The ceiling is no longer sent ...
     config(["camera_head_left", "camera_wrist_right"])
-    script.samples(3)
+    script.samples(times[2])
     # ... and then again, as captured.
     config(["camera_head_left", "camera_wrist_right", "camera_ceiling"])
-    script.samples(4)
-    outputs = script.run(monkeypatch, ticks=[FRAME_NS * index for index in range(1, 5)])
+    script.samples(times[3])
+    outputs = script.run(monkeypatch, ticks=times)
 
     second, fourth = outputs[1][0], outputs[3][0]
-    # A camera added fills the rows before its first image with that image.
-    assert source_times(second, "camera_wrist_right") == [2, 2, 2, 2]
-    # Resized otherwise, the ceiling starts over; the others and the state keep their history.
-    assert source_times(second, "camera_ceiling") == [2, 2, 2, 2]
-    assert second.field("images").values.field(
-        "camera_ceiling"
-    ).to_numpy_ndarray().shape == (
-        4,
-        4,
-        6,
-        3,
-    )
-    assert source_times(second, "camera_head_left") == [1, 1, 1, 2]
-    assert qpos(second) == [[1.0] * 16, [2.0] * 16]
-    # No longer sent, its images left the history: sent again, it starts over.
-    assert source_times(fourth, "camera_ceiling") == [4, 4, 4, 4]
-    assert source_times(fourth, "camera_wrist_right") == [2, 2, 3, 4]
-    assert source_times(fourth, "camera_head_left") == [1, 2, 3, 4]
+    first_two = [times[0]] * 3 + [times[1]]
+    assert source_times(second, "camera_wrist_right") == first_two
+    assert source_times(second, "camera_ceiling") == first_two
+    ceiling = second.field("images").values.field("camera_ceiling").to_numpy_ndarray()
+    assert ceiling.shape == (4, 4, 6, 3)  # every row resized the new way
+    assert [
+        row["source_timestamp_ns"]["right"] for row in rows(second, "states")
+    ] == times[:2]
+    for name in ("camera_head_left", "camera_wrist_right", "camera_ceiling"):
+        assert source_times(fourth, name) == times
+    ceiling = fourth.field("images").values.field("camera_ceiling").to_numpy_ndarray()
+    assert ceiling.shape == (4, 2, 3, 3)  # as captured again
 
 
 def test_a_camera_without_new_frames_is_reported_once(monkeypatch, capsys):
