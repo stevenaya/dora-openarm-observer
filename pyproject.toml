@@ -14,7 +14,7 @@
 
 [project]
 name = "dora-openarm-observer"
-version = "1.1.0"
+version = "2.0.0"
 authors = [{ name = "Enactic, Inc." }]
 description = "Dora node that sends OpenArm observations with their history"
 license = { text = "Apache-2.0" }
