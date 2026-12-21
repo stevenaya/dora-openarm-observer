@@ -22,6 +22,7 @@ import math
 
 from conftest import (
     ATTEMPT,
+    CAMERAS,
     CEILING_UP,
     FRAME_NS,
     Script,
@@ -47,7 +48,7 @@ def attempt(name):
 
 
 def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeypatch):
-    script = Script()
+    script = Script(extras={"phase": "int64"})
     day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
     def frame_time(index, number):
@@ -63,9 +64,8 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         selection(images=(-FRAME_NS, 0), states=(-2 * FRAME_NS, -FRAME_NS, 0)),
         ATTEMPT,
     )
-    script.add("task_prompt", pa.array(["fold the towel"]), identity)
-    script.add("phase_classifier_result", pa.array([{"phase": 2}]))
-    script.start(**identity)
+    script.start(prompt="fold the towel", **identity)
+    script.add("phase", pa.array([2]))
     for index in range(3):
         for side, offset in (("right", 1), ("left", 2)):
             script.add(
@@ -77,7 +77,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
                     "observation_timestamp": ns(index) + offset,
                 },
             )
-        for number, name in enumerate(observer.CAMERA_ORDER):
+        for number, name in enumerate(CAMERAS):
             script.add(name, camera(index), {"timestamp": frame_time(index, number)})
         script.add("tick")
 
@@ -91,24 +91,25 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
     assert value.type.names == [
         "id",
         "task_prompt",
-        "phase_classifier_result",
+        "extras",
         "images",
         "states",
     ]
     assert value.field("id").to_pylist() == [2]
     assert value.field("task_prompt").to_pylist() == ["fold the towel"]
-    assert value.field("phase_classifier_result").to_pylist() == [{"phase": 2}]
+    assert value.field("extras").to_pylist() == [{"phase": 2}]
 
-    # Images: one row per history time, oldest first, each camera with its shape.
+    # Images: one row per history time, oldest first, each camera with its shape;
+    # every camera wired, in name order.
     images = value.field("images").values
     assert images.type.names == [
         "timestamp_ns",
-        *observer.CAMERA_ORDER,
+        *sorted(CAMERAS),
         "source_timestamp_ns",
     ]
     # A row's time is the one it asks for; each camera shows its nearest frame.
     assert images.field("timestamp_ns").to_pylist() == [times[2] - FRAME_NS, times[2]]
-    for number, name in enumerate(observer.CAMERA_ORDER):
+    for number, name in enumerate(CAMERAS):
         column = images.field(name)
         assert column.type == pa.fixed_shape_tensor(pa.uint8(), [2, 3, 3])
         pixels = column.to_numpy_ndarray()
@@ -144,7 +145,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         "state_part_sizes": [8, 8],
         "image_history_dt_ns": [-FRAME_NS, 0],
         "state_history_dt_ns": [-2 * FRAME_NS, -FRAME_NS, 0],
-        **{f"{name}.encoding": "rgb8" for name in observer.CAMERA_ORDER},
+        **{f"{name}.encoding": "rgb8" for name in CAMERAS},
     }
     # The rows of the first observation before the episode began show its first samples.
     first = rows(outputs[0][0], "states")
@@ -188,38 +189,39 @@ def test_a_start_sends_once_its_config_and_its_arms_are_there(monkeypatch, arms)
         status(side, "started")  # left over from before: answers no Start
     for number, config_first in ((0, True), (1, False)):
         identity = attempt(str(number))
+        t = 100 * (number + 1)  # when the Start is sent
         if config_first:
             script.add("config", selection(), identity)
-        script.add("command", pa.array(["start"]), identity)
-        script.samples(1)  # the arms have not answered
+        script.add("command", pa.array(["start"]), {**identity, "timestamp": t})
+        script.samples(t + 1)  # the arms have not answered
         for side in arms:
             status(side, "stopped")
             status(side, "started", attempt("old"))  # an answer to another Start
-        script.samples(2)
+        script.samples(t + 2)
         for side in arms[:-1]:
             status(side, "started", identity)
-            script.samples(3)
-        script.samples(4, tick=False)
-        status(arms[-1], "started", identity)
+            script.samples(t + 3)
+        script.samples(t + 4, tick=False)
+        # The arm passes the Start's metadata on, its send time included.
+        status(arms[-1], "started", {**identity, "timestamp": t})
         script.add("tick")  # samples from before the arms were ready are not used
         if not config_first:
-            script.samples(5)  # the config held is the previous Start's
+            script.samples(t + 6)  # the config held is the previous Start's
             script.add("config", selection(), identity)
         if "left" not in arms:
-            # An arm this observer is not set up for: its samples are not taken.
-            script.add("arm_left", arm(99.0), {"timestamp": 99})
-            script.add("camera_wrist_left", camera(99), {"timestamp": 99})
-        script.samples(10 + number)
+            # An arm this observer is not set up for: its state is not taken.
+            script.add("arm_left", arm(99.0), {"timestamp": t + 7})
+        script.samples(t + 10)
         for side in arms:
             status(side, "aligned")  # still ready: the history goes on
         script.add("tick")
         script.add("command", pa.array(["intervene"]))
-        script.samples(20)
+        script.samples(t + 20)
 
     outputs = script.run(monkeypatch)
     width = 8 * len(arms)
-    assert [qpos(value) for value, _ in outputs] == [[[10.0] * width]] * 2 + [
-        [[11.0] * width]
+    assert [qpos(value) for value, _ in outputs] == [[[110.0] * width]] * 2 + [
+        [[210.0] * width]
     ] * 2
     # Each Start counts its observations from 0.
     assert [value.field("id").to_pylist() for value, _ in outputs] == [
@@ -236,13 +238,14 @@ def test_a_start_sends_once_its_config_and_its_arms_are_there(monkeypatch, arms)
     ]
     value, metadata = outputs[0]
     assert metadata["state_parts"] == list(arms)
+    # The cameras are those wired: the script wires no left wrist camera then.
     assert ("camera_wrist_left" in rows(value, "images")[0]) == ("left" in arms)
 
 
 def test_a_task_change_renames_the_attempt_and_keeps_the_rest(monkeypatch):
     script = Script()
     script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
-    script.start()
+    script.start(prompt="a task")
     script.samples(1)
     script.add("task_prompt", pa.array(["another task"]), attempt("b"))
     script.samples(2)
@@ -267,11 +270,90 @@ def test_a_task_change_renames_the_attempt_and_keeps_the_rest(monkeypatch):
     )
 
 
+def test_a_value_counts_for_the_episode_it_was_sent_in(monkeypatch):
+    """Dora does not keep the order of different outputs: send times decide."""
+    script = Script(arms=("right",))
+    script.add(
+        "config", selection(cameras=["camera_ceiling"], images=(-10, 0)), attempt("a")
+    )
+    # The UI's prompt, sent after the Start, and the arm's answer come first.
+    # The answer passes the Start's metadata on: its send time, rounded down.
+    script.add("task_prompt", pa.array(["pick"]), {**attempt("a"), "timestamp": 101})
+    script.add(
+        "arm_right_status", pa.array(["started"]), {**attempt("a"), "timestamp": 99}
+    )
+    script.add("command", pa.array(["start"]), {**attempt("a"), "timestamp": 100})
+    # Sent before the arm was ready, late: neither is shown, nor renames anything.
+    script.add("camera_ceiling", camera(100), {"timestamp": 100})
+    script.add("task_prompt", pa.array(["old"]), {**attempt("z"), "timestamp": 90})
+    script.samples(103)
+    script.add("command", pa.array(["stop"]))
+    # The next Start clears the prompt: nothing is sent until its own comes.
+    script.add(
+        "config", selection(cameras=["camera_ceiling"], images=(-10, 0)), attempt("b")
+    )
+    script.start(**attempt("b"), timestamp=200)
+    script.samples(201)
+    script.add("task_prompt", pa.array(["place"]), {**attempt("b"), "timestamp": 202})
+    script.samples(203)
+
+    outputs = script.run(monkeypatch, times=[110, 210])
+    assert [
+        (value.field("task_prompt")[0].as_py(), metadata["episode_attempt_id"])
+        for value, metadata in outputs
+    ] == [("pick", "a"), ("place", "b")]
+    # Rows ask for 100 and 110, then 200 and 210.
+    assert [source_times(value, "camera_ceiling") for value, _ in outputs] == [
+        [103, 103],
+        [201, 203],
+    ]
+
+
+def test_extras_are_passed_on_with_their_declared_types(monkeypatch):
+    """Each declared extra shows this episode's value, null until it has one."""
+    script = Script(
+        extras={"phase": "int64", "grip": {"mode": "string", "open": "bool"}}
+    )
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.add("phase", pa.array([1]), {"timestamp": 1})  # before the Start
+    script.start(timestamp=2)
+    script.samples(3)
+    script.add("phase", pa.array([4]))
+    grip = pa.array(
+        [{"mode": "pinch", "open": False}],
+        type=pa.struct([("mode", pa.string()), ("open", pa.bool_())]),
+    )
+    script.add("grip", grip)
+    script.samples(5)
+    script.start(timestamp=6)  # a new episode: nothing of the last one
+    script.samples(7)
+
+    outputs = script.run(monkeypatch)
+    assert [value.field("extras").to_pylist()[0] for value, _ in outputs] == [
+        {"phase": None, "grip": None},
+        {"phase": 4, "grip": {"mode": "pinch", "open": False}},
+        {"phase": None, "grip": None},
+    ]
+    assert len({value.field("extras").type for value, _ in outputs}) == 1
+
+
 def start_without_an_attempt_id(script):
     script.add("command", pa.array(["start"]))
 
 
-def a_camera_this_observer_does_not_have(script):
+def an_input_that_is_neither_the_observers_nor_declared(script):
+    script.add("phase_classifier_result", pa.array([{"phase": 2}]))
+
+
+def an_int64_extra_sent(value):
+    def events(script):
+        script.extras = {"phase": "int64"}
+        script.add("phase", value)
+
+    return events
+
+
+def a_camera_that_is_not_wired(script):
     script.add("config", selection(cameras=["camera_wrist_left"]))
 
 
@@ -286,8 +368,12 @@ def a_frame_of_another_size_than_its_resize(script):
     ("events", "error", "match"),
     [
         (start_without_an_attempt_id, RuntimeError, "episode_attempt_id"),
-        # An observer of the right arm only has no left wrist camera.
-        (a_camera_this_observer_does_not_have, ConfigError, "camera_wrist_left"),
+        (an_input_that_is_neither_the_observers_nor_declared, ConfigError, "phase"),
+        # An extra is one value of its declared type.
+        (an_int64_extra_sent(pa.array(["two"])), ValueError, "got 1 of string"),
+        (an_int64_extra_sent(pa.array([1, 2])), ValueError, "got 2 of int64"),
+        # A camera is one that is wired: this script wires no left wrist camera.
+        (a_camera_that_is_not_wired, ConfigError, "camera_wrist_left"),
         (a_frame_of_another_size_than_its_resize, ValueError, "camera_ceiling is 3x2"),
     ],
 )
@@ -326,7 +412,8 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
             "interpolation": "linear",
         },
     ]
-    sent = ["camera_ceiling", "camera_head_left", "camera_wrist_right"]
+    # camera_side is a camera because it is wired as one: no list names it.
+    sent = ["camera_ceiling", "camera_head_left", "camera_side"]
     script = Script()
     script.add("config", selection(cameras=sent, resize=resize), ATTEMPT)
     script.start()
@@ -334,7 +421,7 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
         script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
     for name, image in frames.items():
         script.add(name, jpeg(image), {"timestamp": 1})
-    script.add("camera_wrist_right", jpeg(blue), {"timestamp": 1})
+    script.add("camera_side", jpeg(blue), {"timestamp": 1})
     # Not sent: neither waited for nor decoded, whatever it brings.
     script.add(
         "camera_head_right", pa.array(b"no jpeg", type=pa.uint8()), {"timestamp": 1}
@@ -353,10 +440,10 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
         )
         assert np.array_equal(images.field(name).to_numpy_ndarray()[0], expected)
     # Not named in resize: as the camera delivered it, in RGB order.
-    image = images.field("camera_wrist_right").to_numpy_ndarray()[0]
+    image = images.field("camera_side").to_numpy_ndarray()[0]
     red, green, blue = image.reshape(-1, 3).mean(axis=0)
     assert image.shape == (16, 16, 3) and blue > 200 and red < 50 and green < 50
-    assert metadata["camera_wrist_right.encoding"] == "rgb8"
+    assert metadata["camera_side.encoding"] == "rgb8"
 
 
 def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monkeypatch):
@@ -455,8 +542,8 @@ def test_a_camera_without_new_frames_is_reported_once(monkeypatch, capsys):
         [4],
     ]
 
-    # None since the history was cleared: nothing is sent.
-    script = Script()
+    # Wired, but none since the history began: nothing is sent.
+    script = Script(wired={"camera_ceiling"})
     script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
     script.start()
     script.arms_only(1)
@@ -464,10 +551,21 @@ def test_a_camera_without_new_frames_is_reported_once(monkeypatch, capsys):
     script.arms_only(2)
     script.arms_only(3)
     assert script.run(monkeypatch) == []
+    said = capsys.readouterr().out
     assert (
-        capsys.readouterr().out.count("camera_ceiling has brought no frame for 1500 ms")
-        == 1
+        said.count("camera_ceiling has brought no value for this episode in 1500") == 1
     )
+
+    # A wired prompt that does not come for this episode: nothing is sent.
+    script = Script(wired={"task_prompt"})
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    script.samples(1)
+    script.wait(1500)
+    script.samples(2)
+    assert script.run(monkeypatch) == []
+    said = capsys.readouterr().out
+    assert said.count("task_prompt has brought no value for this episode in 1500") == 1
 
 
 def test_no_camera_sent_leaves_the_image_rows_with_their_times(monkeypatch):
@@ -497,16 +595,20 @@ def test_quit_ends_the_loop_once_the_decoders_are_done(monkeypatch):
             self.shutdown_options = kwargs
             super().shutdown(**kwargs)
 
-    def events():
-        yield {
-            "type": "INPUT",
-            "id": "command",
-            "value": pa.array(["quit"]),
-            "metadata": {},
-        }
-        raise AssertionError("Observer consumed another event after quit")
+    class Node:
+        def node_config(self):
+            return {"inputs": {"command": "ui/command"}, "outputs": ["observation"]}
 
-    monkeypatch.setattr(observer.dora, "Node", events)
+        def __iter__(self):
+            yield {
+                "type": "INPUT",
+                "id": "command",
+                "value": pa.array(["quit"]),
+                "metadata": {"timestamp": 1},
+            }
+            raise AssertionError("Observer consumed another event after quit")
+
+    monkeypatch.setattr(observer.dora, "Node", Node)
     monkeypatch.setattr(observer, "ThreadPoolExecutor", DecodePool)
     monkeypatch.delenv("OBSERVER", raising=False)
     observer.main()

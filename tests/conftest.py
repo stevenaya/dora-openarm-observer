@@ -23,6 +23,7 @@ import numpy as np
 import pyarrow as pa
 
 import dora_openarm_observer.main as observer
+from dora_openarm_observer.source_time import to_ns
 
 STATE_TYPE = pa.struct(
     [
@@ -56,6 +57,14 @@ CONFIG_TYPE = pa.struct(
     ]
 )
 FRAME_NS = 33_333_333
+# The cameras of the scripts; the observer has those that are wired.
+CAMERAS = (
+    "camera_wrist_right",
+    "camera_wrist_left",
+    "camera_head_left",
+    "camera_head_right",
+    "camera_ceiling",
+)
 # The identity of the episode in tests that have only one.
 ATTEMPT = {"episode_attempt_id": "attempt"}
 # Doubles the ceiling camera's frames, which camera() makes 3x2.
@@ -109,25 +118,40 @@ def selection(cameras=None, images=(0,), states=(0,), resize=()):
 
 
 class Script:
-    """Events for one run of the observer loop, and what it sent."""
+    """Events for one run of the observer loop, and what it sent.
 
-    def __init__(self, arms=("right", "left")):
+    The inputs wired are those the script sends, and ``wired`` besides. Every
+    message carries Dora's send time, ``timestamp``: the one it is given, or
+    the latest given before it.
+    """
+
+    def __init__(self, arms=("right", "left"), extras=None, wired=()):
         self.arms, self.events, self.outputs = arms, [], []
+        self.extras, self.wired = extras or {}, set(wired)
         self.clock = 0  # the observer's monotonic clock, in ns
+        self.sent = 0  # the send time of the latest message, in ns
 
     def add(self, name, value=None, metadata=None):
+        metadata = dict(metadata or {})
+        if "timestamp" in metadata:
+            self.sent = max(self.sent, to_ns(metadata["timestamp"]))
+        else:
+            metadata["timestamp"] = self.sent
         self.events.append(
-            {"type": "INPUT", "id": name, "value": value, "metadata": metadata or {}}
+            {"type": "INPUT", "id": name, "value": value, "metadata": metadata}
         )
 
     def wait(self, ms):
         """Let ``ms`` milliseconds pass before the next event."""
         self.events.append({"type": "WAIT", "ns": ms * 1_000_000})
 
-    def start(self, **identity):
-        """Start, and both arms answer it."""
+    def start(self, prompt=None, timestamp=None, **identity):
+        """Start (sent at ``timestamp``), the prompt if one is given, and both arms' answer."""
         identity = identity or ATTEMPT
-        self.add("command", pa.array(["start"]), identity)
+        sent = {} if timestamp is None else {"timestamp": timestamp}
+        self.add("command", pa.array(["start"]), {**identity, **sent})
+        if prompt is not None:
+            self.add("task_prompt", pa.array([prompt]), identity)
         for side in self.arms:
             self.add(f"arm_{side}_status", pa.array(["started"]), identity)
 
@@ -135,7 +159,7 @@ class Script:
         """Add a sample of every arm and camera, source time ``value``; then a tick."""
         for side in self.arms:
             self.add(f"arm_{side}", arm(float(value)), {"timestamp": value})
-        for name in observer.CAMERA_ORDER:
+        for name in CAMERAS:
             if name == "camera_wrist_left" and "left" not in self.arms:
                 continue
             self.add(name, camera(value), {"timestamp": value})
@@ -151,8 +175,12 @@ class Script:
     def run(self, monkeypatch, times=None):
         """Run the observer on the events; ``times``: its wall clock at each observation."""
         script = self
+        wired = {event["id"] for event in self.events if "id" in event} | self.wired
 
         class Node(list):
+            def node_config(self):
+                return {"inputs": dict.fromkeys(wired, "source/output"), "outputs": []}
+
             def __iter__(self):
                 for event in super().__iter__():
                     if event["type"] == "WAIT":
@@ -169,7 +197,9 @@ class Script:
             monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
         monkeypatch.setattr(observer.time, "monotonic_ns", lambda: script.clock)
         monkeypatch.setattr(observer.dora, "Node", lambda: Node(self.events))
-        monkeypatch.setenv("OBSERVER", json.dumps({"arms": list(self.arms)}))
+        monkeypatch.setenv(
+            "OBSERVER", json.dumps({"arms": list(self.arms), "extras": self.extras})
+        )
         observer.main()
         return self.outputs
 

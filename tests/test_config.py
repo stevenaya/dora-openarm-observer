@@ -29,16 +29,32 @@ def test_settings_default_unless_given_and_a_bad_one_stops_the_observer():
         assert config.load(environ).model_dump() == {
             "decode_workers": 4,
             "arms": ["right", "left"],
+            "extras": {},
         }
+    extras = {"phase": "int64", "grip": {"mode": "string", "open": "bool"}}
     settings = config.load(
-        {"OBSERVER": json.dumps({"decode_workers": 8, "arms": ["left"]})}
+        {
+            "OBSERVER": json.dumps(
+                {"decode_workers": 8, "arms": ["left"], "extras": extras}
+            )
+        }
     )
     assert (settings.decode_workers, settings.arms) == (8, ["left"])
+    assert settings.extra_types == {
+        "phase": pa.int64(),
+        "grip": pa.struct([("mode", pa.string()), ("open", pa.bool_())]),
+    }
     for raw, match in (
         # What an observation holds is the config message's, not a setting.
         ('{"history_delta_indices": [0]}', "history_delta_indices: unknown key"),
         ('{"decode_workers": "4"}', "decode_workers"),
         ("[1]", "JSON object"),
+        # An extra is one simple value, or one level of them, and not an own input.
+        ('{"extras": {"phase": "int32"}}', "extras.phase"),
+        ('{"extras": {"grip": {"hand": {"open": "bool"}}}}', "extras.grip"),
+        ('{"extras": {"grip": {}}}', "at least one field"),
+        ('{"extras": {"task_prompt": "string"}}', "input of the observer's own"),
+        ('{"extras": {"camera_extra": "string"}}', "input of the observer's own"),
     ):
         with pytest.raises(config.ConfigError, match=match):
             config.load({"OBSERVER": raw})

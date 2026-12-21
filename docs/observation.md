@@ -24,22 +24,26 @@ Code map:
 | Direction | Name | Content |
 | --- | --- | --- |
 | input | `arm_right`, `arm_left` | The arm's state. |
-| input | `camera_wrist_right`, `camera_wrist_left`, `camera_head_left`, `camera_head_right`, `camera_ceiling` | One JPEG frame. |
+| input | every input named `camera_…` (`camera_wrist_right`, `camera_ceiling`, …) | One JPEG frame. |
 | input | `arm_right_status`, `arm_left_status` | The arm's status. |
 | input | `command` | Start or Stop. |
 | input | `task_prompt` | The task's text. |
-| input | `phase_classifier_result` | Optional; passed on as it is. |
+| input | each declared extra | One simple value, or a struct of them, passed on as it is. |
 | input | `config` | What an observation holds, from the policy node's `observer_config`. |
 | input | `tick` | A Dora timer. |
 | output | `observation` | One observation with its image and state history. |
 
 Only the arms named in the setting `arms` are observed, and they are always
-listed right first. An arm left out may still be wired: its state, its status
-and its wrist camera are ignored.
+listed right first. An arm left out may still be wired: its state and its status
+are ignored. At startup the observer reads which inputs are wired to it: every
+one named `camera_…` is a camera, and one that is none of the above and no
+declared extra stops it.
 
 All times are Unix-epoch nanoseconds on this machine's wall clock
-(`time.time_ns()`). The arms, the cameras and the policy node have to use the
-same clock: the nodes run on one machine.
+(`time.time_ns()`). The arms, the cameras, the UI and the policy node have to
+use the same clock: the nodes run on one machine. Dora gives every message the
+time it was sent, the metadata `timestamp`; section 3 decides by it which
+episode a value belongs to.
 
 ### 1.1 `arm_right`, `arm_left` inputs
 
@@ -51,6 +55,12 @@ arms have to report the same fields.
 
 ### 1.2 Camera inputs
 
+The observer has no list of cameras: an input whose name starts with `camera_`
+is one. A new camera is wired under such a name (`camera_side:
+camera-side/image`) and nothing else changes; the name is the one a model card
+uses for it. A camera the model does not read is simply not listed in the
+card's cameras, whichever arms there are.
+
 The value is one JPEG frame as a flat uint8 array. Only the cameras an
 observation shows are decoded (section 5); the frames of the others are kept as
 they came.
@@ -59,9 +69,9 @@ they came.
 
 The first element of the value is the status as a string. `started` and
 `aligned` mean the arm is ready. The arm answers a Start with that command's
-metadata. During an episode, an arm's change from not ready to ready counts only
-when its `episode_attempt_id` is the Start's (section 3); other statuses are
-applied whatever their metadata.
+metadata. An arm's change from not ready to ready counts for an episode only
+when its `episode_attempt_id` is the Start's and it was sent at or after the
+Start (section 3); other statuses are applied whatever their metadata.
 
 For inference the arm node runs without its align mode (`--no-align`), and its
 answer to a Start is `started`. `aligned` comes only in align mode, used for the
@@ -88,20 +98,41 @@ Metadata of `start`:
 | `episode_attempt_id` | string, required | Names the episode. A Start without it, or with an empty one, stops the node with an error. |
 | `episode_number` | int, optional | Passed on in the observation metadata; kept from before when absent (0 until one is given). |
 
-### 1.5 `task_prompt` and `phase_classifier_result` inputs
+### 1.5 `task_prompt` input
 
-`task_prompt`: the first element of the value is the task's text. Its metadata
-may carry `episode_number` and `episode_attempt_id`; both replace the ones the
+The first element of the value is the task's text. Its metadata may carry
+`episode_number` and `episode_attempt_id`; both replace the ones the
 observations carry. A new `episode_attempt_id` without a Start is a task change
 (section 3).
 
-`phase_classifier_result`: the newest value is passed on unchanged in the next
-observations. It must have exactly one row.
+When `task_prompt` is wired, no observation of an episode is sent before a
+prompt sent at or after its Start has come: each episode shows its own prompt.
+The UI sends one right after every Start. A prompt sent before the Start that
+arrives late is ignored. When `task_prompt` is not wired, observations carry a
+null prompt.
 
-Both are kept across Start and Stop: a new episode's observations carry the
-previous prompt until a new one comes.
+### 1.6 Extras
 
-### 1.6 `config` input
+Inputs declared in the setting `extras` are passed on as they come, in the
+observation's `extras` field. The setting names each one and its type: one
+simple value (`"bool"`, `"int64"`, `"float64"`, `"string"`), or a struct whose
+fields are simple values:
+
+```sh
+export OBSERVER='{"extras": {"phase": "int64", "grip": {"mode": "string", "open": "bool"}}}'
+```
+
+The input has the extra's name in the dataflow (`phase: classifier/phase`).
+Every message is a length-one Arrow array of the declared type; any other
+stops the node with an error naming the input. A name may not be one of the
+observer's own inputs, nor start with `arm_` or `camera_`. A declared extra that
+is not wired is reported at startup and stays null.
+
+Observations are not held back for extras. Each one shows its newest value sent
+at or after the episode's Start, or null of its type: the field always has the
+same type, whatever has come.
+
+### 1.7 `config` input
 
 A length-one Arrow struct array, sent by the policy node at every Start with
 that Start's `episode_attempt_id` in the metadata. It is always the complete
@@ -128,8 +159,8 @@ from the model card unchanged. A camera without an entry is sent as it delivers
 its frames.
 
 The message is checked like a startup setting: an unknown or missing field, a
-wrong type, a history that breaks the rule, a camera this observer does not
-have, a camera named twice, or a `resize` that does not fit its source or names
+wrong type, a history that breaks the rule, a camera that is not wired to the
+observer, a camera named twice, or a `resize` that does not fit its source or names
 a camera that is not sent stops the node. A later `config` takes effect with the
 next observation.
 
@@ -144,13 +175,13 @@ value:    [{"cameras": ["camera_ceiling", "camera_wrist_right"],
 metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37", "timestamp": 1700000000020000000}
 ```
 
-### 1.7 `tick` input
+### 1.8 `tick` input
 
 Any value. Connect it to a Dora timer at the cameras' rate
 (`dora/timer/millis/33`). It sends an observation when the frames have not
-(section 2), and it is when a silent camera is noticed.
+(section 2), and it is when a silent camera or a missing prompt is noticed.
 
-### 1.8 `observation` output
+### 1.9 `observation` output
 
 **Value.** A length-one Arrow struct array: what exists once per observation,
 and two tables.
@@ -158,8 +189,8 @@ and two tables.
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `id` | int64 | Counts the observations of an episode from 0. |
-| `task_prompt` | string | The newest `task_prompt`; null before the first. |
-| `phase_classifier_result` | as received | The newest `phase_classifier_result`. Before the first it is a bare null, so the field's type changes when one comes. |
+| `task_prompt` | string | The episode's task prompt (1.5); null when `task_prompt` is not wired. |
+| `extras` | struct | Only when extras are declared: one field per extra, in the declared order, with the episode's value or null (1.6). |
 | `images` | list<struct> | One row per `image_history_dt_ns` entry, oldest first. |
 | `states` | list<struct> | One row per `state_history_dt_ns` entry, oldest first. |
 
@@ -168,7 +199,7 @@ Rows of `images`:
 | Field | Arrow type | Meaning |
 | --- | --- | --- |
 | `timestamp_ns` | int64 | The time the row asks for: the observation's time plus the row's `image_history_dt_ns` entry. |
-| `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image of the frame nearest to that time, cut and resized when `resize` names the camera. One column per camera sent, in the order `camera_wrist_right`, `camera_wrist_left`, `camera_head_left`, `camera_head_right`, `camera_ceiling` when `cameras` is null, otherwise in the order `cameras` lists them. |
+| `<camera>` | fixed_shape_tensor<uint8>[height, width, 3] | The RGB image of the frame nearest to that time, cut and resized when `resize` names the camera. One column per camera sent, in name order when `cameras` is null, otherwise in the order `cameras` lists them. |
 | `source_timestamp_ns` | struct of int64, one per camera | When each frame shown was taken. Absent when no camera is sent. |
 
 Rows of `states`:
@@ -199,7 +230,7 @@ type because the columns are nested in the `images` struct.
 value: [{
   "id":          42,
   "task_prompt": "pick up the cup",
-  "phase_classifier_result": null,
+  "extras":      {"phase": 2, "grip": null},  // with extras declared; grip has not come yet
   "images": [{"timestamp_ns": 1700000000135000000, "camera_ceiling": /* uint8 [224, 224, 3] */,
               "source_timestamp_ns": {"camera_ceiling": 1700000000121000000}},
              {"timestamp_ns": 1700000000235000000, "camera_ceiling": /* uint8 [224, 224, 3] */,
@@ -229,9 +260,10 @@ takes every Dora event:
   send.
 - **An arm's status, `command`, `task_prompt`, `config`**: applied at once
   (section 3).
-- **`phase_classifier_result`**: kept for the next observations.
-- **`tick`**: notices silent cameras (section 7), and sends if the frames have
-  not.
+- **An extra**: checked against its declared type and kept for the next
+  observations.
+- **`tick`**: notices silent cameras and a missing prompt (section 7), and
+  sends if the frames have not.
 - **Dora `STOP`**: ends the loop.
 
 An observation may be sent only when all of these hold:
@@ -239,8 +271,8 @@ An observation may be sent only when all of these hold:
 1. an episode is running;
 2. the `config` held is the one for the last Start;
 3. every configured arm has answered that Start with a ready status;
-4. every arm observed and every camera sent have a sample that arrived since
-   the samples were last dropped.
+4. every arm observed and every camera sent have a sample of this episode, and
+   so has `task_prompt` when it is wired (section 3).
 
 Within those limits it is sent:
 
@@ -271,29 +303,39 @@ that are not, and stacks the rows.
 
 ## 3. Episodes
 
-An episode begins with `start`. The Start:
+An episode begins with `start`, which names it with its `episode_attempt_id`;
+every observation carries that id.
 
-- names the episode with its `episode_attempt_id`, which every observation
-  carries;
-- forgets every arm's status: each arm has to answer this Start;
-- drops all samples and starts the observation count at 0.
+**What belongs to an episode is decided by send time.** Dora keeps the order of
+one output, not between outputs: the UI's prompt, sent right after its Start,
+or an arm's answer to it may arrive before the Start does. So a value counts
+for the episode when it was sent at or after a starting point, wherever it
+arrived; nothing is dropped for arriving early.
+
+| Value | Counts from |
+| --- | --- |
+| an arm's ready status (with the Start's id), `task_prompt`, extras | the Start's send time |
+| arm states and camera frames | when every configured arm is ready: the latest send time of the statuses that made them ready |
+
+A Start therefore clears the previous episode's prompt, extras and arm
+answers without dropping anything: they were sent before it. Samples taken
+before every arm was ready are dropped once it is, and later arrivals of such
+samples are ignored, so the first observation shows nothing of the trajectory
+the arms took to get ready. The observation count starts at 0 then.
 
 The `config` for the Start may come before or after it. One sent for another
 attempt is held but sends nothing.
 
-When every configured arm has answered the Start with a ready status, the
-samples are dropped again and the count restarts. The first observation then
-shows no sample of the trajectory the arms took to get ready. A change between
-`started` and `aligned` drops nothing. A status that is not ready stops the
-observations; when the arm answers ready again, with the Start's id, the
-samples are dropped and the count restarts as after the Start.
+A change between `started` and `aligned` keeps the arm ready. A status that is
+not ready stops the observations; when the arm answers ready again, with the
+Start's id, the history begins again from that answer and the count restarts.
 
 A task change is a `task_prompt` with another `episode_attempt_id`, without a
 Start. The observations carry the new id from then on; the selection, the
 arms' answers and the history stay. The arms still answer with the Start's id.
 
-`stop`, `intervene` and `quit` end the episode and drop all samples. Nothing is
-sent until the next Start.
+`stop`, `intervene` and `quit` end the episode. Nothing is sent until the next
+Start.
 
 ## 4. History and times
 
@@ -381,15 +423,18 @@ refuses the settings, a warning says that instead.
 
 - **A camera without new frames.** A camera sent that has brought no new frame
   for a second is reported once in the log. Silence is measured from its last
-  frame or the last drop of the samples, and checked on ticks while
+  frame or from when every arm was ready, and checked on ticks while
   observations may be sent. Its last frame keeps being sent, and the tick keeps
   the observations going. When it brings a frame again, the log says so.
-- **A camera without any frame.** When a camera sent has brought none since
-  the samples were last dropped, nothing is sent until it does; after a second
-  this is reported once.
-- **A ready status before the Start.** The Start forgets every arm's status,
-  so an answer that arrives before the Start it answers does not count. An arm
-  answers a Start after receiving it.
+- **A camera without any frame**, or a wired `task_prompt` without a value,
+  for this episode: nothing is sent until it comes; after a second this is
+  reported once.
+- **An answer, a prompt or an extra that arrives before its Start** counts once
+  the Start comes, because it was sent after it (section 3).
+- **An extra of another type than declared**, or with other than one value,
+  stops the node.
+- **An input that is neither the observer's own nor a declared extra** stops
+  the node at startup.
 - **A frame of another size than its `resize`**, or a JPEG of a camera sent that
   does not decode, stops the node when an observation shows it.
 - **Frames of one camera that change size** without a `resize` stop the node
@@ -398,10 +443,9 @@ refuses the settings, a warning says that instead.
 - **An arm state that is not a struct of lists with `qpos: list<float32>`**
   stops the node when an observation shows it; so do two arms whose newest
   samples report different fields.
-- **A `phase_classifier_result` with other than one row** stops the node when
-  the next observation is built.
-- **An arm this observer is not set up for**: its state, status and wrist
-  camera are ignored, even when wired.
+- **An arm this observer is not set up for**: its state and status are
+  ignored, even when wired. Its wrist camera, when wired, is a camera like any
+  other; a model that does not read it does not list it.
 - **The arms' source-time field** (4.3) is chosen by the first arm sample and
   printed once in the log: `Arm observation timestamp field: …`.
 - **`quit` while waiting** for a Start, a `config` or the arms ends the node as

@@ -40,8 +40,10 @@ the row asks for.
   each camera's images are cut and resized. Nothing is sent before.
 - **Episodes.** `start` on `command` begins one and must name it with
   `episode_attempt_id`; `stop`, `intervene` and `quit` end it. Observations
-  begin once every arm has answered the Start as ready, and show nothing from
-  before that.
+  begin once every arm has answered the Start as ready and, when `task_prompt`
+  is wired, the episode's prompt has come; they show nothing from before. What
+  belongs to an episode is decided by the time Dora says a message was sent,
+  so a prompt or an answer that arrives before its Start still counts.
 - **When.** An observation goes out as soon as every camera sent has a new
   frame; the `tick` sends one when the frames have not, for instance when a
   camera falls silent. A silent camera is reported once in the log.
@@ -49,8 +51,12 @@ the row asks for.
   row asks for the observation's time plus its offset and shows every input's
   sample nearest to it; the rows report the times they ask for, and when each
   sample shown was taken.
-- **Images.** A frame of a camera sent is decoded to RGB, cut and resized as
-  soon as it comes, once. Cameras not sent are neither waited for nor decoded.
+- **Images.** Every input named `camera_…` is a camera: a new one only needs to
+  be wired. A frame of a camera sent is decoded to RGB, cut and resized as soon
+  as it comes, once. Cameras not sent are neither waited for nor decoded.
+- **Extras.** Inputs declared in the settings, each a simple value or a struct
+  of them, are passed on in the observation's `extras` field: the episode's
+  newest value, or null until one comes.
 
 [docs/observation.md](docs/observation.md) describes the interfaces, the
 message formats, the loop, episodes, history and times, images and the edge
@@ -67,10 +73,11 @@ does too, and the error names the key.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `decode_workers` | `4` | JPEG decode threads; an integer above 0 |
-| `arms` | `["right", "left"]` | The arms observed: `"right"` and/or `"left"`, each once, in any order (output is always right first). An arm left out may be wired; its state, status and wrist camera are ignored. |
+| `arms` | `["right", "left"]` | The arms observed: `"right"` and/or `"left"`, each once, in any order (output is always right first). An arm left out may be wired; its state and status are ignored. |
+| `extras` | `{}` | Inputs passed on as they come: name -> `"bool"`, `"int64"`, `"float64"`, `"string"`, or an object of those for a struct. Each is wired as an input of that name. |
 
 ```sh
-export OBSERVER='{"decode_workers": 6}'
+export OBSERVER='{"decode_workers": 6, "extras": {"phase": "int64"}}'
 ```
 
 What an observation holds is not a setting: it follows from what the model
