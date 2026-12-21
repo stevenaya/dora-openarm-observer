@@ -507,3 +507,25 @@ def test_a_start_without_an_attempt_id_stops_the_observer(monkeypatch):
     script.add("command", pa.array(["start"]))
     with pytest.raises(RuntimeError, match="episode_attempt_id"):
         script.run(monkeypatch)
+
+
+def test_an_arm_that_becomes_ready_again_after_a_task_change_is_accepted(monkeypatch):
+    """Its status names the Start, not the attempt the task change began."""
+    script = Script()
+    script.add("config", selection(), ATTEMPT)
+    script.start()
+    script.samples(1)
+    script.add("task_prompt", pa.array(["another task"]), {"episode_attempt_id": "b"})
+    script.add("arm_left_status", pa.array(["stopped"]))
+    script.samples(2)
+    script.add("arm_left_status", pa.array(["started"]), {"episode_attempt_id": "b"})
+    script.samples(3)
+    script.add("arm_left_status", pa.array(["started"]), ATTEMPT)
+    script.samples(4)
+
+    outputs = script.run(monkeypatch)
+    assert [qpos(value) for value, _ in outputs] == [[[1.0] * 16], [[4.0] * 16]]
+    assert [metadata["episode_attempt_id"] for _, metadata in outputs] == [
+        "attempt",
+        "b",
+    ]
