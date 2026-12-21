@@ -109,9 +109,10 @@ Rows of `states`:
 The observer keeps each input's recent samples by source time, back to the
 oldest row asked for (plus 100 ms). For each row, every camera sent and every
 arm shows its sample whose source time is nearest to the row's time; rows from
-before the history began show the input's first sample. A frame is decoded,
-cut and resized when it is first shown and kept for the rows that show it
-later, so each frame is decoded once. The observer's clock and the source
+before the history began show the input's first sample. A frame of a camera
+sent is decoded, cut and resized in the decode threads as soon as it comes,
+so a tick mostly finds its frames ready; it is kept for every row that shows
+it, so each frame is decoded once. The observer's clock and the source
 times must be the same clock: the nodes run on one machine.
 
 The tensor columns need pyarrow 12 or newer on both ends. Dora keeps the tensor

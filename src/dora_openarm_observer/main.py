@@ -56,6 +56,8 @@ class _Sample:
     # A camera's image as sent, once decoded, and the resize it was made with.
     image: np.ndarray | None = None
     made_with: object = None
+    # A decode started when the frame came: the resize and its future.
+    decoding: tuple | None = None
     # An arm's state fields, once read.
     state: dict | None = None
 
@@ -156,14 +158,19 @@ def _images_table(buffers, targets, cameras, resize, decode_pool):
     """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
 
     A row's `timestamp_ns` is the time it asks for; each camera shows its frame
-    nearest to that time. A frame is decoded, cut and resized once, when it is
-    first shown, and kept with the sample. Each camera column is a fixed-shape
-    tensor `[height, width, 3]` uint8.
+    nearest to that time. A frame is decoded, cut and resized once, mostly as
+    soon as it came, and kept with the sample. Each camera column is a
+    fixed-shape tensor `[height, width, 3]` uint8.
     """
     chosen = {name: _nearest(buffers[name], targets) for name in cameras}
     todo = {}
     for name, samples in chosen.items():
         for sample in samples:
+            if sample.decoding is not None:
+                made_with, future = sample.decoding
+                sample.decoding = None
+                if made_with == resize.get(name):
+                    sample.image, sample.made_with = future.result(), made_with
             if sample.image is None or sample.made_with != resize.get(name):
                 todo[id(sample)] = (name, sample)
     futures = [
@@ -471,10 +478,17 @@ def main():
                     ),
                 )
             elif event_id in CAMERA_ORDER:
-                keep(
-                    event_id,
-                    _Sample(event["value"], source_time.camera(event["metadata"])),
-                )
+                sample = _Sample(event["value"], source_time.camera(event["metadata"]))
+                keep(event_id, sample)
+                if episode_active and chosen is not None and event_id in sent(chosen):
+                    # Decoded in the background, ready by the time a tick shows it.
+                    resize = chosen.resize_by_camera.get(event_id)
+                    sample.decoding = (
+                        resize,
+                        decode_pool.submit(
+                            _decode_camera, event_id, sample.value.to_numpy(), resize
+                        ),
+                    )
                 heard[event_id] = time.monotonic_ns()
                 if event_id in silent:
                     silent.discard(event_id)
