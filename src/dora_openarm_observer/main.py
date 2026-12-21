@@ -335,8 +335,7 @@ def main():
                     },
                 )
                 metadata["episode_number"] = episode_number
-                if episode_attempt_id is not None:
-                    metadata["episode_attempt_id"] = episode_attempt_id
+                metadata["episode_attempt_id"] = episode_attempt_id
                 node.send_output("observation", output, metadata)
                 observation["id"] += 1
 
@@ -354,6 +353,13 @@ def main():
                         event["metadata"].get("episode_number", episode_number)
                     )
                     episode_attempt_id = event["metadata"].get("episode_attempt_id")
+                    if (
+                        not isinstance(episode_attempt_id, str)
+                        or not episode_attempt_id
+                    ):
+                        raise RuntimeError(
+                            "A start command needs episode_attempt_id in its metadata"
+                        )
                     # A task change gives the observations another attempt id
                     # without a Start; the selection stays that of this Start.
                     started_attempt_id = episode_attempt_id

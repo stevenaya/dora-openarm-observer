@@ -11,9 +11,10 @@ are not accepted. Camera inputs contain JPEG bytes, decoded in parallel.
 Connect `command` and each configured `arm_<side>_status` as well as `tick`,
 and `config` to the policy node's `observer_config` output.
 After `start`, output waits for all configured arms to report `started` or
-`aligned` for the current attempt (when `episode_attempt_id` is supplied),
-then waits for fresh arm and camera samples. `stop`, `intervene`, and `quit`
-pause output and clear history. Startup samples are not reused.
+`aligned` for the current attempt, then waits for fresh arm and camera
+samples. `stop`, `intervene`, and `quit` pause output and clear history.
+Startup samples are not reused. A `start` without `episode_attempt_id` in its
+metadata stops the node.
 
 ## Settings
 
@@ -103,7 +104,7 @@ type because the columns are nested in the `images` struct.
 | --- | --- | --- |
 | `timestamp` | int (ns) | The observation's time: the observer clock when it began handling the tick, before decoding. Equals the last row's `timestamp_ns` in both tables. |
 | `episode_number` | int | From the Start command / task prompt |
-| `episode_attempt_id` | str | Only when the UI supplied one |
+| `episode_attempt_id` | str | From the Start command; a task change without a Start replaces it |
 | `<camera>.encoding` | str | `rgb8`, for each camera sent |
 | `state_parts` | list of str | The arms the state lists are made of, in order: `["right", "left"]` |
 | `state_part_sizes` | list of int | The number of joint values of each part, measured from `qpos`: `[8, 8]` |
