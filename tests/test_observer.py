@@ -43,6 +43,20 @@ CONFIG_TYPE = pa.struct(
         ("cameras", pa.list_(pa.string())),
         ("image_history_dt_ns", pa.list_(pa.int64())),
         ("state_history_dt_ns", pa.list_(pa.int64())),
+        (
+            "resize",
+            pa.list_(
+                pa.struct(
+                    [
+                        ("camera", pa.string()),
+                        ("source", pa.list_(pa.int64())),
+                        ("crop", pa.list_(pa.int64())),
+                        ("size", pa.list_(pa.int64())),
+                        ("interpolation", pa.string()),
+                    ]
+                )
+            ),
+        ),
     ]
 )
 FRAME_NS = 33_333_333
@@ -70,13 +84,14 @@ def arm(value, joints=8):
     )
 
 
-def selection(cameras=None, images=(0,), states=(0,)):
+def selection(cameras=None, images=(0,), states=(0,), resize=()):
     return pa.array(
         [
             {
                 "cameras": cameras,
                 "image_history_dt_ns": list(images),
                 "state_history_dt_ns": list(states),
+                "resize": list(resize),
             }
         ],
         type=CONFIG_TYPE,
@@ -549,3 +564,98 @@ def test_images_are_sent_in_rgb_channel_order(monkeypatch):
     red, green, blue = image[0].reshape(-1, 3).mean(axis=0)
     assert blue > 200 and red < 50 and green < 50
     assert metadata["camera_ceiling.encoding"] == "rgb8"
+
+
+def jpeg(image):
+    encoded, data = cv2.imencode(".jpg", image)
+    assert encoded
+    return pa.array(data.reshape(-1), type=pa.uint8())
+
+
+def test_named_cameras_are_cut_and_resized_as_the_config_says(monkeypatch):
+    """Each named camera gets its own box, size and algorithm; the others go as captured."""
+    rng = np.random.default_rng(0)
+    frames = {
+        name: cv2.resize(
+            rng.integers(0, 256, (12, 16, 3), dtype=np.uint8),
+            (64, 48),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        for name in ("camera_ceiling", "camera_head_left")
+    }
+    resize = [
+        {
+            "camera": "camera_ceiling",
+            "source": [64, 48],
+            "crop": [5, 3, 61, 45],
+            "size": [20, 14],
+            "interpolation": "area",
+        },
+        {
+            "camera": "camera_head_left",
+            "source": [64, 48],
+            "crop": [0, 6, 64, 42],
+            "size": [24, 18],
+            "interpolation": "linear",
+        },
+    ]
+    sent = ["camera_ceiling", "camera_head_left", "camera_wrist_right"]
+    script = Script()
+    script.add("config", selection(cameras=sent, resize=resize), ATTEMPT)
+    script.start()
+    script.samples(1, tick=False)
+    for name, image in frames.items():
+        script.add(name, jpeg(image), {"timestamp": 2})
+    script.add("tick")
+
+    ((value, _),) = script.run(monkeypatch)
+    images = value.field("images").values
+    for item, algorithm in zip(resize, (cv2.INTER_AREA, cv2.INTER_LINEAR)):
+        name = item["camera"]
+        x0, y0, x1, y1 = item["crop"]
+        decoded = cv2.imdecode(jpeg(frames[name]).to_numpy(), cv2.IMREAD_COLOR_RGB)
+        expected = cv2.resize(
+            decoded[y0:y1, x0:x1], tuple(item["size"]), interpolation=algorithm
+        )
+        image = images.field(name).to_numpy_ndarray()[0]
+        assert image.shape == (item["size"][1], item["size"][0], 3)
+        assert np.array_equal(image, expected)
+    # Not named: sent as the camera delivered it.
+    assert images.field("camera_wrist_right").to_numpy_ndarray()[0].shape == (2, 3, 3)
+
+
+CEILING_UP = {
+    "camera": "camera_ceiling",
+    "source": [3, 2],  # what camera() makes
+    "crop": [0, 0, 3, 2],
+    "size": [6, 4],
+    "interpolation": "linear",
+}
+
+
+def test_a_frame_of_another_size_than_the_resize_expects_stops_the_observer(
+    monkeypatch,
+):
+    script = Script()
+    resize = [{**CEILING_UP, "source": [960, 600], "crop": [0, 0, 960, 600]}]
+    script.add("config", selection(resize=resize), ATTEMPT)
+    script.start()
+    script.samples(1)
+    with pytest.raises(ValueError, match="camera_ceiling is 3x2"):
+        script.run(monkeypatch)
+
+
+def test_a_config_that_resizes_otherwise_starts_the_history_over(monkeypatch):
+    """Rows of different sizes cannot go into one table: the history restarts."""
+    script = Script()
+    script.add("config", selection(images=(-FRAME_NS, 0)), ATTEMPT)
+    script.start()
+    script.samples(1)
+    script.add("config", selection(images=(-FRAME_NS, 0), resize=[CEILING_UP]), ATTEMPT)
+    script.samples(2)
+    outputs = script.run(monkeypatch, ticks=[FRAME_NS, 2 * FRAME_NS])
+    rows_ = rows(outputs[1][0], "images")
+    # Both rows are the one snapshot taken since: the earlier one is gone.
+    assert [row["timestamp_ns"] for row in rows_] == [2 * FRAME_NS] * 2
+    image = outputs[1][0].field("images").values.field("camera_ceiling")
+    assert image.to_numpy_ndarray().shape == (2, 4, 6, 3)

@@ -38,6 +38,7 @@ CAMERA_ORDER = (
     "camera_ceiling",
 )
 ARMS = ("right", "left")
+INTERPOLATION = {"area": cv2.INTER_AREA, "linear": cv2.INTER_LINEAR}
 # Snapshots are kept this much longer than the oldest row asked for.
 _WINDOW_MARGIN_NS = 100_000_000
 
@@ -85,20 +86,34 @@ def _arm_state(value):
     return state
 
 
-def _decode_camera(encoded):
-    """Decode one JPEG frame to RGB `[height, width, 3]` uint8."""
+def _decode_camera(name, encoded, resize):
+    """Decode one JPEG frame to RGB `[height, width, 3]` uint8; cut and resize it if asked."""
     image = cv2.imdecode(encoded, cv2.IMREAD_COLOR_RGB)
     if image is None:
-        raise ValueError("Failed to decode JPEG camera observation")
-    return image
+        raise ValueError(f"Failed to decode JPEG camera observation {name}")
+    if resize is None:
+        return image
+    height, width = image.shape[:2]
+    if [width, height] != resize.source:
+        raise ValueError(
+            f"{name} is {width}x{height}; the model's resize is for "
+            f"{resize.source[0]}x{resize.source[1]} frames"
+        )
+    x0, y0, x1, y1 = resize.crop
+    return cv2.resize(
+        image[y0:y1, x0:x1],
+        tuple(resize.size),
+        interpolation=INTERPOLATION[resize.interpolation],
+    )
 
 
-def _build_snapshot(latest, timestamp, decode_pool):
+def _build_snapshot(latest, timestamp, decode_pool, resize):
     """Decode the latest sample of every input into one snapshot.
 
     `latest` maps each input to its sample: the Arrow `value` (an arm's
     length-one state struct, or a camera's JPEG bytes as a flat uint8 array)
-    and its `source_timestamp` in ns.
+    and its `source_timestamp` in ns. `resize` maps a camera to how its image
+    is cut and resized.
 
     JPEG decode is submitted to the persistent executor before results are
     consumed in canonical camera order.
@@ -123,7 +138,9 @@ def _build_snapshot(latest, timestamp, decode_pool):
     futures = {
         name: decode_pool.submit(
             _decode_camera,
+            name,
             latest[name]["value"].to_numpy(),
+            resize.get(name),
         )
         for name in camera_names
     }
@@ -299,7 +316,11 @@ def main():
                 # The observation's time: taken before decoding, so that what
                 # follows counts as delay after it.
                 timestamp = time.time_ns()
-                policy_history.append(_build_snapshot(latest, timestamp, decode_pool))
+                policy_history.append(
+                    _build_snapshot(
+                        latest, timestamp, decode_pool, chosen.resize_by_camera
+                    )
+                )
                 oldest = timestamp - chosen.window_ns - _WINDOW_MARGIN_NS
                 while policy_history[0].timestamp < oldest:
                     policy_history.popleft()
@@ -327,8 +348,12 @@ def main():
                 observation_id += 1
 
             elif event_id == "config":
-                # Takes effect with the next tick; the snapshots already taken stay.
+                # Takes effect with the next tick; the snapshots already taken
+                # stay, unless their images are cut or resized otherwise.
+                previous = chosen
                 chosen = config.selection(event["value"], available)
+                if previous is not None and previous.resize != chosen.resize:
+                    policy_history.clear()
                 chosen_attempt_id = event["metadata"].get("episode_attempt_id")
 
             elif event_id == "command":
