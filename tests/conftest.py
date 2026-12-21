@@ -183,13 +183,5 @@ def qpos(value):
     return [row["state"]["qpos"] for row in rows(value, "states")]
 
 
-def sent_cameras(value):
-    return [
-        name
-        for name in value.field("images").values.type.names
-        if name.startswith("camera")
-    ]
-
-
 def source_times(value, camera):
     return [row["source_timestamp_ns"][camera] for row in rows(value, "images")]
