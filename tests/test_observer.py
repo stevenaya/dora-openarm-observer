@@ -529,3 +529,23 @@ def test_an_arm_that_becomes_ready_again_after_a_task_change_is_accepted(monkeyp
         "attempt",
         "b",
     ]
+
+
+def test_images_are_sent_in_rgb_channel_order(monkeypatch):
+    script = Script()
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    script.samples(1, tick=False)
+    blue = np.zeros((16, 16, 3), dtype=np.uint8)
+    blue[..., 0] = 255  # OpenCV encodes from blue, green, red.
+    encoded, jpeg = cv2.imencode(".jpg", blue)
+    assert encoded
+    script.add("camera_ceiling", pa.array(jpeg.reshape(-1)), {"timestamp": 2})
+    script.add("tick")
+
+    ((value, metadata),) = script.run(monkeypatch)
+    image = value.field("images").values.field("camera_ceiling").to_numpy_ndarray()
+    assert image.shape == (1, 16, 16, 3)
+    red, green, blue = image[0].reshape(-1, 3).mean(axis=0)
+    assert blue > 200 and red < 50 and green < 50
+    assert metadata["camera_ceiling.encoding"] == "rgb8"
