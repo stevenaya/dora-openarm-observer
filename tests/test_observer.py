@@ -107,6 +107,11 @@ class Script:
 
     def __init__(self, arms=("right", "left")):
         self.arms, self.events, self.outputs = arms, [], []
+        self.clock = 0  # the observer's monotonic clock, in ns
+
+    def wait(self, ms):
+        """Let ``ms`` milliseconds pass before the next event."""
+        self.events.append({"type": "WAIT", "ns": ms * 1_000_000})
 
     def add(self, name, value=None, metadata=None):
         self.events.append(
@@ -133,6 +138,13 @@ class Script:
         script = self
 
         class Node(list):
+            def __iter__(self):
+                for event in super().__iter__():
+                    if event["type"] == "WAIT":
+                        script.clock += event["ns"]
+                        continue
+                    yield event
+
             def send_output(self, name, value, metadata):
                 assert name == "observation"
                 script.outputs.append((value, dict(metadata)))
@@ -140,6 +152,7 @@ class Script:
         if ticks is not None:
             clock = iter(ticks)
             monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
+        monkeypatch.setattr(observer.time, "monotonic_ns", lambda: script.clock)
         monkeypatch.setattr(observer.dora, "Node", lambda: Node(self.events))
         monkeypatch.setenv("OBSERVER", json.dumps({"arms": list(self.arms)}))
         observer.main()
@@ -744,3 +757,51 @@ def test_a_camera_no_longer_sent_leaves_the_history(monkeypatch):
     value = outputs[2][0]
     assert source_times(value, "camera_head_left") == [1, 2, 3]
     assert source_times(value, "camera_ceiling") == [3, 3, 3]
+
+
+def arms_only(script, value):
+    for side in script.arms:
+        script.add(f"arm_{side}", arm(float(value)), {"timestamp": value})
+    script.add("tick")
+
+
+def test_a_camera_gone_silent_is_reported_once_and_so_is_its_return(
+    monkeypatch, capsys
+):
+    script = Script()
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    script.samples(1)
+    script.wait(1500)
+    arms_only(script, 2)
+    arms_only(script, 3)
+    script.add("camera_ceiling", camera(4), {"timestamp": 4})
+    script.add("tick")
+
+    outputs = script.run(monkeypatch)
+    said = capsys.readouterr().out
+    assert said.count("camera_ceiling has brought no new frame for 1500 ms") == 1
+    assert said.count("camera_ceiling brings frames again") == 1
+    # Observations go on throughout, with its last frame while it is silent.
+    assert [source_times(value, "camera_ceiling") for value, _ in outputs] == [
+        [1],
+        [1],
+        [1],
+        [4],
+    ]
+
+
+def test_a_camera_that_brings_nothing_is_reported_while_nothing_is_sent(
+    monkeypatch, capsys
+):
+    script = Script()
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    arms_only(script, 1)
+    script.wait(1500)
+    arms_only(script, 2)
+    arms_only(script, 3)
+
+    assert script.run(monkeypatch) == []
+    said = capsys.readouterr().out
+    assert said.count("camera_ceiling has brought no frame for 1500 ms") == 1

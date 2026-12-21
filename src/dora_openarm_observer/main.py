@@ -41,6 +41,8 @@ ARMS = ("right", "left")
 INTERPOLATION = {"area": cv2.INTER_AREA, "linear": cv2.INTER_LINEAR}
 # Snapshots are kept this much longer than the oldest row asked for.
 _WINDOW_MARGIN_NS = 100_000_000
+# A camera sent that brings no new frame for this long is reported, once.
+CAMERA_SILENCE_NS = 1_000_000_000
 
 
 @dataclass(frozen=True)
@@ -307,12 +309,41 @@ def main():
     last_task_prompt = None
     arm_status = dict.fromkeys(f"arm_{side}_status" for side in arms)
 
+    # When each camera last brought a frame (monotonic clock), and the cameras
+    # reported as silent until they bring one again.
+    heard = {}
+    silent = set()
+
     def restart():
         """Forget what was sampled: the next observation is the first of its history."""
         nonlocal observation_id
         policy_history.clear()
         latest.update(dict.fromkeys(latest))
         observation_id = 0
+        # A new sample is expected from now on.
+        heard.update(dict.fromkeys(latest, time.monotonic_ns()))
+        silent.clear()
+
+    def report_silent_cameras(cameras):
+        """Warn once about each camera sent that has brought no frame for a while."""
+        now = time.monotonic_ns()
+        for name in cameras:
+            quiet_ms = (now - heard.get(name, now)) // 1_000_000
+            if name in silent or quiet_ms * 1_000_000 < CAMERA_SILENCE_NS:
+                continue
+            silent.add(name)
+            if latest[name] is None:
+                print(
+                    f"WARNING: {name} has brought no frame for {quiet_ms} ms; "
+                    "no observation is sent until it does",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"WARNING: {name} has brought no new frame for {quiet_ms} ms; "
+                    "its last frame is sent again",
+                    flush=True,
+                )
 
     try:
         for event in node:
@@ -331,13 +362,14 @@ def main():
                     or any(
                         status not in READY_STATUSES for status in arm_status.values()
                     )
-                    or any(
-                        latest[name] is None for name in (*arm_inputs, *sent(chosen))
-                    )
                 ):
                     # Nothing is sent without the selection for this episode,
-                    # outside an episode, before every arm is ready, or before
-                    # both arms and every camera sent have a sample taken since.
+                    # outside an episode, or before every arm is ready.
+                    continue
+                report_silent_cameras(sent(chosen))
+                if any(latest[name] is None for name in (*arm_inputs, *sent(chosen))):
+                    # Nor before both arms and every camera sent have a sample
+                    # taken since.
                     continue
 
                 # The observation's time: taken before decoding, so that what
@@ -473,6 +505,10 @@ def main():
                     "value": event["value"],
                     "source_timestamp": source_time.camera(event["metadata"]),
                 }
+                heard[event_id] = time.monotonic_ns()
+                if event_id in silent:
+                    silent.discard(event_id)
+                    print(f"{event_id} brings frames again", flush=True)
     finally:
         decode_pool.shutdown(wait=True)
 

@@ -68,7 +68,11 @@ or a camera this observer does not have stops the node.
   from the selection of the one before. A task change without a Start keeps
   the selection.
 - Only the cameras sent are waited for, decoded and kept in the history; a
-  camera not sent may deliver nothing at all. A camera without a `resize`
+  camera not sent may deliver nothing at all. A camera sent that has brought
+  no new frame for a second, while observations are due, is reported once in
+  the log: its last frame keeps being sent, or, when it has brought none
+  since the history was cleared, nothing is sent until it does. Its next frame
+  is reported too. A camera without a `resize`
   entry is sent as it delivers its images.
 - A later `config` takes effect with the next tick. The snapshots already taken
   are kept, so a longer history is filled from them as far as they reach. A
