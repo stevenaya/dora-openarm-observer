@@ -45,13 +45,15 @@ _WINDOW_MARGIN_NS = 100_000_000
 
 @dataclass(frozen=True)
 class _Snapshot:
-    """Everything sampled on one tick."""
+    """Everything sampled on one tick: the arms and the cameras being sent."""
 
     timestamp: int
     # State field -> its values, right arm first, then left.
     state: dict[str, pa.Array]
     # The arms the state is made of, with the number of joints of each.
     parts: dict[str, int]
+    # Camera -> its image as sent. A camera taken out of the history is
+    # removed here; snapshots from before a camera was added do not have it.
     cameras: dict[str, np.ndarray]
     # Source time (ns) of the sample each camera and each arm contributed.
     source_timestamps: dict[str, int]
@@ -107,13 +109,13 @@ def _decode_camera(name, encoded, resize):
     )
 
 
-def _build_snapshot(latest, timestamp, decode_pool, resize):
-    """Decode the latest sample of every input into one snapshot.
+def _build_snapshot(latest, timestamp, decode_pool, cameras, resize):
+    """Decode the latest sample of both arms and of the cameras sent into one snapshot.
 
     `latest` maps each input to its sample: the Arrow `value` (an arm's
     length-one state struct, or a camera's JPEG bytes as a flat uint8 array)
-    and its `source_timestamp` in ns. `resize` maps a camera to how its image
-    is cut and resized.
+    and its `source_timestamp` in ns. `cameras` are the cameras sent; `resize`
+    maps a camera to how its image is cut and resized.
 
     JPEG decode is submitted to the persistent executor before results are
     consumed in canonical camera order.
@@ -132,7 +134,7 @@ def _build_snapshot(latest, timestamp, decode_pool, resize):
         name: pa.concat_arrays([arms[side][name] for side in arms]) for name in fields
     }
 
-    camera_names = tuple(name for name in CAMERA_ORDER if name in latest)
+    camera_names = tuple(cameras)
     for name in camera_names:
         source_timestamps[name] = latest[name]["source_timestamp"]
     futures = {
@@ -175,20 +177,33 @@ def _times(snapshots, streams):
     )
 
 
-def _images_table(snapshots, cameras):
+def _camera_rows(history, rows, name):
+    """Each row's snapshot for one camera: the row's own, or else the oldest that has it.
+
+    A camera added to the history later than a row's snapshot fills that row
+    with its first image.
+    """
+    first = next(snapshot for snapshot in history if name in snapshot.cameras)
+    return [snapshot if name in snapshot.cameras else first for snapshot in rows]
+
+
+def _images_table(history, rows, cameras):
     """Rows of `{timestamp_ns, <camera>..., source_timestamp_ns}`, oldest first.
 
     Each camera column is a fixed-shape tensor `[height, width, 3]` uint8, so a
     reader gets the shape with the data and the bytes without a copy.
     """
-    arrays = [pa.array([snapshot.timestamp for snapshot in snapshots], type=pa.int64())]
+    arrays = [pa.array([snapshot.timestamp for snapshot in rows], type=pa.int64())]
     names = ["timestamp_ns"]
+    times = []
     for name in cameras:
-        images = np.stack([snapshot.cameras[name] for snapshot in snapshots])
+        sources = _camera_rows(history, rows, name)
+        images = np.stack([snapshot.cameras[name] for snapshot in sources])
         arrays.append(pa.FixedShapeTensorArray.from_numpy_ndarray(images))
         names.append(name)
+        times.append(_times(sources, (name,)).field(name))
     if cameras:
-        arrays.append(_times(snapshots, cameras))
+        arrays.append(pa.StructArray.from_arrays(times, list(cameras)))
         names.append("source_timestamp_ns")
     return _table(pa.StructArray.from_arrays(arrays, names))
 
@@ -239,7 +254,11 @@ def _build_output(history, chosen, cameras, extra):
     images = _select(history, latest.timestamp, chosen.image_history_dt_ns)
     states = _select(history, latest.timestamp, chosen.state_history_dt_ns)
     value = pa.StructArray.from_arrays(
-        [*extra.values(), _images_table(images, cameras), _states_table(states)],
+        [
+            *extra.values(),
+            _images_table(history, images, cameras),
+            _states_table(states),
+        ],
         [*extra, "images", "states"],
     )
     metadata = {
@@ -264,6 +283,12 @@ def main():
     latest = dict.fromkeys(_inputs(arms))
     observation_id = 0
     available = tuple(name for name in CAMERA_ORDER if name in latest)
+    arm_inputs = tuple(f"arm_{side}" for side in ARMS if side in arms)
+
+    def sent(selection):
+        """Name the cameras an observation of `selection` holds."""
+        return available if selection.cameras is None else tuple(selection.cameras)
+
     source_time = SourceTime()
     policy_history = deque()
     # What to send, from the `config` input, and the attempt it was sent for.
@@ -306,11 +331,13 @@ def main():
                     or any(
                         status not in READY_STATUSES for status in arm_status.values()
                     )
-                    or any(sample is None for sample in latest.values())
+                    or any(
+                        latest[name] is None for name in (*arm_inputs, *sent(chosen))
+                    )
                 ):
                     # Nothing is sent without the selection for this episode,
                     # outside an episode, before every arm is ready, or before
-                    # every input has a sample taken since.
+                    # both arms and every camera sent have a sample taken since.
                     continue
 
                 # The observation's time: taken before decoding, so that what
@@ -318,7 +345,11 @@ def main():
                 timestamp = time.time_ns()
                 policy_history.append(
                     _build_snapshot(
-                        latest, timestamp, decode_pool, chosen.resize_by_camera
+                        latest,
+                        timestamp,
+                        decode_pool,
+                        sent(chosen),
+                        chosen.resize_by_camera,
                     )
                 )
                 oldest = timestamp - chosen.window_ns - _WINDOW_MARGIN_NS
@@ -333,7 +364,7 @@ def main():
                 output, metadata = _build_output(
                     policy_history,
                     chosen,
-                    available if chosen.cameras is None else tuple(chosen.cameras),
+                    sent(chosen),
                     {
                         "id": pa.array([observation_id], type=pa.int64()),
                         "task_prompt": pa.array([last_task_prompt], type=pa.string()),
@@ -348,12 +379,23 @@ def main():
                 observation_id += 1
 
             elif event_id == "config":
-                # Takes effect with the next tick; the snapshots already taken
-                # stay, unless their images are cut or resized otherwise.
+                # Takes effect with the next tick. The snapshots already taken
+                # stay; a camera no longer sent, or now cut or resized
+                # otherwise, is taken out of them.
                 previous = chosen
                 chosen = config.selection(event["value"], available)
-                if previous is not None and previous.resize != chosen.resize:
-                    policy_history.clear()
+                if previous is not None:
+                    before, after = previous.resize_by_camera, chosen.resize_by_camera
+                    dropped = [
+                        name
+                        for name in sent(previous)
+                        if name not in sent(chosen)
+                        or before.get(name) != after.get(name)
+                    ]
+                    for snapshot in policy_history:
+                        for name in dropped:
+                            snapshot.cameras.pop(name, None)
+                            snapshot.source_timestamps.pop(name, None)
                 chosen_attempt_id = event["metadata"].get("episode_attempt_id")
 
             elif event_id == "command":
