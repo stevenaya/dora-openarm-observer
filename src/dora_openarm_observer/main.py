@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Node to collect the last observation."""
+"""Node that samples the arms and cameras on every tick and sends observations."""
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -56,19 +56,13 @@ class _Snapshot:
     source_timestamps: dict[str, int]
 
 
-def _reset_observation(observation, arms):
-    """Initialize/reset observations to None and ID to 0."""
-    observation.clear()
-    if "right" in arms:
-        observation["arm_right"] = None
-        observation["camera_wrist_right"] = None
-    if "left" in arms:
-        observation["arm_left"] = None
-        observation["camera_wrist_left"] = None
-    observation["camera_head_left"] = None
-    observation["camera_head_right"] = None
-    observation["camera_ceiling"] = None
-    observation["id"] = 0
+def _inputs(arms):
+    """Name the inputs sampled: each arm's state, its wrist camera, the shared cameras."""
+    absent = {f"camera_wrist_{side}" for side in ARMS if side not in arms}
+    return (
+        *(f"arm_{side}" for side in ARMS if side in arms),
+        *(name for name in CAMERA_ORDER if name not in absent),
+    )
 
 
 def _arm_state(value):
@@ -98,27 +92,20 @@ def _decode_camera(encoded):
     return image
 
 
-def _build_snapshot(observation, timestamp, decode_pool):
+def _build_snapshot(latest, timestamp, decode_pool):
     """Decode the latest sample of every input into one snapshot.
 
-    observation keys (all values but "id" hold the sample's Arrow "value" and
-    its "source_timestamp" in ns):
-      "arm_right"          – the arm's state struct, len 1
-      "arm_left"           – the arm's state struct, len 1
-      "camera_wrist_right" – JPEG-encoded uint8 flat array, 960×600
-      "camera_wrist_left"  – JPEG-encoded uint8 flat array, 960×600
-      "camera_head_left"   – JPEG-encoded uint8 flat array, 1280×720
-      "camera_head_right"  – JPEG-encoded uint8 flat array, 1280×720
-      "camera_ceiling"     – JPEG-encoded uint8 flat array, 960×600
-      "id"                 – int64, incremented for each observation
+    `latest` maps each input to its sample: the Arrow `value` (an arm's
+    length-one state struct, or a camera's JPEG bytes as a flat uint8 array)
+    and its `source_timestamp` in ns.
 
     JPEG decode is submitted to the persistent executor before results are
     consumed in canonical camera order.
     """
     arms, parts, source_timestamps = {}, {}, {}
     for side in ARMS:
-        if f"arm_{side}" in observation:
-            sample = observation[f"arm_{side}"]
+        if f"arm_{side}" in latest:
+            sample = latest[f"arm_{side}"]
             arms[side] = _arm_state(sample["value"])
             parts[side] = len(arms[side]["qpos"])
             source_timestamps[side] = sample["source_timestamp"]
@@ -129,13 +116,13 @@ def _build_snapshot(observation, timestamp, decode_pool):
         name: pa.concat_arrays([arms[side][name] for side in arms]) for name in fields
     }
 
-    camera_names = tuple(name for name in CAMERA_ORDER if name in observation)
+    camera_names = tuple(name for name in CAMERA_ORDER if name in latest)
     for name in camera_names:
-        source_timestamps[name] = observation[name]["source_timestamp"]
+        source_timestamps[name] = latest[name]["source_timestamp"]
     futures = {
         name: decode_pool.submit(
             _decode_camera,
-            observation[name]["value"].to_numpy(),
+            latest[name]["value"].to_numpy(),
         )
         for name in camera_names
     }
@@ -222,8 +209,6 @@ def _states_table(snapshots):
 
 def _select(history, latest_timestamp, history_dt_ns):
     """Select the nearest snapshot for every row; startup pads with the episode's first."""
-    if not history:
-        raise ValueError("Cannot select from empty policy history")
     return [
         min(history, key=lambda item: abs(item.timestamp - (latest_timestamp + dt)))
         for dt in history_dt_ns
@@ -261,9 +246,10 @@ def main():
     arms = settings.arms
 
     node = dora.Node()
-    observation = {}
-    _reset_observation(observation, arms)
-    available = tuple(name for name in CAMERA_ORDER if name in observation)
+    # The latest sample of every input, and the number of the next observation.
+    latest = dict.fromkeys(_inputs(arms))
+    observation_id = 0
+    available = tuple(name for name in CAMERA_ORDER if name in latest)
     source_time = SourceTime()
     policy_history = deque()
     # What to send, from the `config` input, and the attempt it was sent for.
@@ -282,6 +268,13 @@ def main():
     last_task_prompt = None
     arm_status = dict.fromkeys(f"arm_{side}_status" for side in arms)
 
+    def restart():
+        """Forget what was sampled: the next observation is the first of its history."""
+        nonlocal observation_id
+        policy_history.clear()
+        latest.update(dict.fromkeys(latest))
+        observation_id = 0
+
     try:
         for event in node:
             if event["type"] == "STOP":
@@ -295,24 +288,21 @@ def main():
                 if (
                     chosen is None
                     or chosen_attempt_id != started_attempt_id
-                    or any(v is None for v in observation.values())
+                    or not episode_active
+                    or any(
+                        status not in READY_STATUSES for status in arm_status.values()
+                    )
+                    or any(sample is None for sample in latest.values())
                 ):
-                    # Without the selection for this episode, or while any
-                    # input isn't ready yet, we skip this tick.
-                    continue
-                if not episode_active or any(
-                    status not in READY_STATUSES for status in arm_status.values()
-                ):
-                    policy_history.clear()
-                    _reset_observation(observation, arms)
+                    # Nothing is sent without the selection for this episode,
+                    # outside an episode, before every arm is ready, or before
+                    # every input has a sample taken since.
                     continue
 
                 # The observation's time: taken before decoding, so that what
                 # follows counts as delay after it.
                 timestamp = time.time_ns()
-                policy_history.append(
-                    _build_snapshot(observation, timestamp, decode_pool)
-                )
+                policy_history.append(_build_snapshot(latest, timestamp, decode_pool))
                 oldest = timestamp - chosen.window_ns - _WINDOW_MARGIN_NS
                 while policy_history[0].timestamp < oldest:
                     policy_history.popleft()
@@ -327,7 +317,7 @@ def main():
                     chosen,
                     available if chosen.cameras is None else tuple(chosen.cameras),
                     {
-                        "id": pa.array([observation["id"]], type=pa.int64()),
+                        "id": pa.array([observation_id], type=pa.int64()),
                         "task_prompt": pa.array([last_task_prompt], type=pa.string()),
                         "phase_classifier_result": (
                             pa.nulls(1) if phase is None else phase
@@ -337,7 +327,7 @@ def main():
                 metadata["episode_number"] = episode_number
                 metadata["episode_attempt_id"] = episode_attempt_id
                 node.send_output("observation", output, metadata)
-                observation["id"] += 1
+                observation_id += 1
 
             elif event_id == "config":
                 # Takes effect with the next tick; the snapshots already taken stay.
@@ -363,13 +353,10 @@ def main():
                     # A task change gives the observations another attempt id
                     # without a Start; the selection stays that of this Start.
                     started_attempt_id = episode_attempt_id
-                    policy_history.clear()
-                    _reset_observation(observation, arms)
+                    restart()
                 elif command in STOP_COMMANDS:
                     episode_active = False
-                    episode_attempt_id = None
-                    policy_history.clear()
-                    _reset_observation(observation, arms)
+                    restart()
                     if command == "quit":
                         break
 
@@ -393,8 +380,7 @@ def main():
                     value in READY_STATUSES for value in arm_status.values()
                 ):
                     # Start with fresh images/state, not samples from the startup trajectory.
-                    policy_history.clear()
-                    _reset_observation(observation, arms)
+                    restart()
             elif event_id == "phase_classifier_result":
                 last_phase_classifier_result = event["value"]
             elif event_id == "task_prompt":
@@ -405,21 +391,21 @@ def main():
                 episode_attempt_id = event["metadata"].get(
                     "episode_attempt_id", episode_attempt_id
                 )
-            elif event_id not in observation:
+            elif event_id not in latest:
                 # A sample of an arm this observer is not set up for: its wires
                 # may still be there, its state and wrist camera are not taken.
                 pass
             elif event_id in ("arm_right", "arm_left"):
                 # Source times follow the recorder's rule (see source_time.py),
                 # evaluated for every sample as the recorder does.
-                observation[event_id] = {
+                latest[event_id] = {
                     "value": event["value"],
                     "source_timestamp": source_time.joint_state(
                         event_id, event["metadata"]
                     ),
                 }
             elif event_id in CAMERA_ORDER:
-                observation[event_id] = {
+                latest[event_id] = {
                     "value": event["value"],
                     "source_timestamp": source_time.camera(event["metadata"]),
                 }
