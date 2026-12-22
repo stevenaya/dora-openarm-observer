@@ -242,6 +242,29 @@ def _states_table(buffers, targets, arms):
     return table, parts
 
 
+def _extras_field(types, current):
+    """Make the `extras` field: each extra's value and when it was sent, null without one.
+
+    `current` maps every declared extra to its (value, send time) of this
+    episode, or to None.
+    """
+    values = pa.StructArray.from_arrays(
+        [
+            pa.nulls(1, type=types[name]) if item is None else item[0]
+            for name, item in current.items()
+        ],
+        list(current),
+    )
+    sent = pa.StructArray.from_arrays(
+        [
+            pa.array([None if item is None else item[1]], type=pa.int64())
+            for item in current.values()
+        ],
+        list(current),
+    )
+    return pa.StructArray.from_arrays([values, sent], ["values", "source_timestamp_ns"])
+
+
 def _build_output(buffers, timestamp, chosen, cameras, arms, decode_pool, extra):
     """Assemble one observation at ``timestamp``: its single-row value and its metadata.
 
@@ -472,30 +495,14 @@ def main():
             "task_prompt": pa.array([episode_prompt()], type=pa.string()),
         }
         if extra_types:
-            # This episode's value of each extra and when it was sent, null
-            # until it has one.
-            current = {
-                name: extras[name]
-                if name in extras and counts(extras[name][1])
-                else None
-                for name in extra_types
-            }
-            values = pa.StructArray.from_arrays(
-                [
-                    pa.nulls(1, type=extra_types[name]) if item is None else item[0]
-                    for name, item in current.items()
-                ],
-                list(current),
-            )
-            sent = pa.StructArray.from_arrays(
-                [
-                    pa.array([None if item is None else item[1]], type=pa.int64())
-                    for item in current.values()
-                ],
-                list(current),
-            )
-            fields["extras"] = pa.StructArray.from_arrays(
-                [values, sent], ["values", "source_timestamp_ns"]
+            fields["extras"] = _extras_field(
+                extra_types,
+                {
+                    name: extras[name]
+                    if name in extras and counts(extras[name][1])
+                    else None
+                    for name in extra_types
+                },
             )
         output, metadata = _build_output(
             buffers,
@@ -628,7 +635,7 @@ def main():
                 if event_id in silent:
                     silent.discard(event_id)
                     print(f"{event_id} brings frames again", flush=True)
-                if not (episode_active and chosen is not None):
+                if not episode_active or chosen is None:
                     continue
                 if event_id not in sent_cameras():
                     continue

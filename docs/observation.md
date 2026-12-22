@@ -434,8 +434,8 @@ refuses the settings, a warning says that instead.
 - **A camera without new frames.** A camera sent that has brought no new frame
   for a second is reported once in the log. Silence is measured from its last
   frame or from when every arm was ready, and checked on ticks while
-  observations may be sent. Its last frame keeps being sent, and the tick keeps
-  the observations going. When it brings a frame again, the log says so.
+  observations may be sent. Its last frame keeps being sent. When it brings a
+  frame again, the log says so.
 - **A camera without any frame**, or a wired `task_prompt` without a value,
   for this episode: nothing is sent until it comes; after a second this is
   reported once.
