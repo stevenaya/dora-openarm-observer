@@ -290,9 +290,11 @@ second with fresh arm states.
 A tick at the cameras' rate may settle at a phase where every observation
 shows the frames of the period before. The cameras' own Dora timer makes this
 likely: the cameras take a frame on its tick, the frame arrives after that tick,
-and the observer can send it only at the next one. A queue of one keeps ticks
-from piling up when building an observation takes longer than the period; the
-observations then slow down instead:
+and the observer can send it only at the next one. A faster tick makes this less
+likely, but the image delay then varies from one observation to the next; which
+tick to use is still open. A queue of one keeps ticks from piling up when
+building an observation takes longer than the period; the observations then slow
+down instead:
 
 ```yaml
 inputs:

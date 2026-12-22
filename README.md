@@ -53,8 +53,10 @@ every input's sample nearest to the time the row asks for.
   may settle at a phase where every observation shows the frames of the period
   before. The cameras' own Dora timer makes this likely: the cameras take a
   frame on its tick, the frame arrives after that tick, and the observer can
-  send it only at the next one. A queue of one keeps ticks from piling up when
-  building an observation takes longer than the period.
+  send it only at the next one. A faster tick makes this less likely, but the
+  image delay then varies from one observation to the next; which tick to use
+  is still open. A queue of one keeps ticks from piling up when building an
+  observation takes longer than the period.
 - **History.** Each input's samples are kept by the time they were taken. Each
   row asks for the observation's time plus its offset and shows every input's
   sample nearest to it; the rows report the times they ask for, and when each
