@@ -41,6 +41,7 @@ import pytest
 
 import dora_openarm_observer.main as observer
 from dora_openarm_observer.config import ConfigError
+from dora_openarm_observer.source_time import to_ns
 
 
 def attempt(name):
@@ -309,6 +310,35 @@ def test_a_value_counts_for_the_episode_it_was_sent_in(monkeypatch):
         [103, 103],
         [201, 203],
     ]
+
+
+def test_send_times_given_as_datetimes_decide_the_same(monkeypatch):
+    """Dora gives every message its send time as a datetime, microseconds apart."""
+    day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def at(us):
+        return {"timestamp": day + datetime.timedelta(microseconds=us)}
+
+    script = Script(arms=("right",))
+    script.add("config", selection(cameras=["camera_ceiling"]), {**ATTEMPT, **at(0)})
+    # The prompt, sent after the Start, comes first; so does the arm's answer,
+    # with the Start's send time passed on, 1 us earlier after conversions.
+    script.add("task_prompt", pa.array(["pick"]), {**ATTEMPT, **at(3)})
+    script.add("arm_right_status", pa.array(["started"]), {**ATTEMPT, **at(1)})
+    script.add("command", pa.array(["start"]), {**ATTEMPT, **at(2)})
+    # Sent before the Start, late: not this episode's prompt.
+    script.add("task_prompt", pa.array(["old"]), {**ATTEMPT, **at(1)})
+    script.add("arm_right", arm(1.0), at(5))
+    script.add("camera_ceiling", camera(1), at(6))
+    script.add("tick", None, at(7))
+
+    ((value, metadata),) = script.run(monkeypatch, times=[to_ns(at(7)["timestamp"])])
+    assert value.field("task_prompt").to_pylist() == ["pick"]
+    assert source_times(value, "camera_ceiling") == [to_ns(at(6)["timestamp"])]
+    assert rows(value, "states")[0]["source_timestamp_ns"] == {
+        "right": to_ns(at(5)["timestamp"])
+    }
+    assert metadata["reference_timestamp_ns"] == to_ns(at(7)["timestamp"])
 
 
 def test_extras_are_passed_on_with_their_declared_types(monkeypatch):
