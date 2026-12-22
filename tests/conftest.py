@@ -17,10 +17,12 @@
 # ruff: noqa: D102, D103, D107
 
 import json
+import os
 
 import cv2
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import dora_openarm_observer.main as observer
 from dora_openarm_observer.source_time import to_ns
@@ -117,6 +119,17 @@ def selection(cameras=None, images=(0,), states=(0,), resize=()):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_outside_settings(monkeypatch):
+    """Take settings only from what a test gives, not from the shell running it."""
+    for name in os.environ:
+        if name.startswith("OBSERVER_") or name in (
+            "OPENARM_CONFIG",
+            "DORA_NODE_CONFIG",
+        ):
+            monkeypatch.delenv(name)
+
+
 class Script:
     """Events for one run of the observer loop, and what it sent.
 
@@ -200,13 +213,16 @@ class Script:
             monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
         monkeypatch.setattr(observer.time, "monotonic_ns", lambda: script.clock)
         monkeypatch.setattr(observer.dora, "Node", lambda: Node(self.events))
-        settings = {
-            "arms": list(self.arms),
-            "extras": self.extras,
-            "regions": self.regions,
-        }
-        monkeypatch.setenv("OBSERVER", json.dumps(settings))
-        observer.main()
+        observer.main(
+            [
+                "--arms",
+                json.dumps(list(self.arms)),
+                "--extras",
+                json.dumps(self.extras),
+                "--regions",
+                json.dumps(self.regions),
+            ]
+        )
         return self.outputs
 
 

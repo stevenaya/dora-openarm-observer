@@ -728,6 +728,5 @@ def test_quit_ends_the_loop_once_the_decoders_are_done(monkeypatch):
 
     monkeypatch.setattr(observer.dora, "Node", Node)
     monkeypatch.setattr(observer, "ThreadPoolExecutor", DecodePool)
-    monkeypatch.delenv("OBSERVER", raising=False)
-    observer.main()
+    observer.main([])
     assert len(pools) == 1 and pools[0].shutdown_options == {"wait": True}

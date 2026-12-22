@@ -30,6 +30,7 @@ import time
 
 from . import config
 from .memory import keep_freed_memory
+from .settings import load
 from .source_time import SourceTime, to_ns
 
 
@@ -375,9 +376,12 @@ def _check_wiring(wired, settings):
         )
 
 
-def main():
-    """Keep the arms' and cameras' recent samples and send observations."""
-    settings = config.load()
+def main(args=None):
+    """Keep the arms' and cameras' recent samples and send observations.
+
+    ``args``: the command line, sys.argv by default.
+    """
+    settings = load(config.ObserverConfig, args)
     keep_freed_memory()
     configured = tuple(side for side in ARMS if side in settings.arms)
     node = dora.Node()

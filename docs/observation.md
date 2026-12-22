@@ -14,7 +14,8 @@ Code map:
 
 | File | Holds |
 | --- | --- |
-| `config.py` | the startup settings (`OBSERVER`) and the `config` message |
+| `config.py` | the startup settings and the `config` message |
+| `settings.py` | where the startup settings come from: arguments, environment, the experiment file; the same file in every node that reads its settings this way |
 | `source_time.py` | when a sample was taken; byte-identical in `dora-openarm-dataset-recorder` |
 | `memory.py` | keeps the memory an observation frees for the next one |
 | `main.py` | Dora inputs and output, the sample buffers, the loop, building an observation |
@@ -84,10 +85,13 @@ inputs:
   camera_head_right: camera-head-stereo/image
 ```
 
-```sh
-OBSERVER='{"regions": {
-  "camera_head_left":  [0, 0, 1280, 720],
-  "camera_head_right": [1280, 0, 2560, 720]}}'
+```yaml
+# The experiment file that OPENARM_CONFIG names
+nodes:
+  observer:
+    regions:
+      camera_head_left: [0, 0, 1280, 720]
+      camera_head_right: [1280, 0, 2560, 720]
 ```
 
 The value is one frame as a flat uint8 array, in the encoding its metadata
@@ -168,8 +172,12 @@ observation's `extras` field. The setting names each one and its type: one
 simple value (`"bool"`, `"int64"`, `"float64"`, `"string"`), or a struct whose
 fields are simple values:
 
-```sh
-export OBSERVER='{"extras": {"phase": "int64", "grip": {"mode": "string", "open": "bool"}}}'
+```yaml
+nodes:
+  observer:
+    extras:
+      phase: int64
+      grip: {mode: string, open: bool}
 ```
 
 The input has the extra's name in the dataflow (`phase: classifier/phase`).

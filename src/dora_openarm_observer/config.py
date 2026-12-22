@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Observer settings, read from the ``OBSERVER`` environment variable."""
+"""Observer settings and the `config` message.
 
-import json
-import os
+The settings come from arguments ``--name``, variables ``OBSERVER_NAME``, or the
+experiment file.
+"""
+
 from typing import Literal
 
 import pyarrow as pa
@@ -28,8 +30,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_settings import SettingsConfigDict
 
-ENV_VAR = "OBSERVER"
+from .settings import NodeSettings
 
 # The inputs the observer has of its own; an extra may not take one of these
 # names, nor one that starts like an arm's or a camera's.
@@ -47,17 +50,17 @@ ARROW_TYPES = {
 
 
 class ConfigError(ValueError):
-    """The settings in the environment variable are not usable."""
+    """The `config` message, or what is wired to the observer, is not usable."""
 
 
-class ObserverConfig(BaseModel):
+class ObserverConfig(NodeSettings):
     """Startup settings of the observer node.
 
     What goes into an observation is not a startup setting: the policy node
     says it with the `config` input (see `Selection`).
     """
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = SettingsConfigDict(env_prefix="OBSERVER_")
 
     # Persistent threads that make the images.
     decode_workers: int = Field(default=4, gt=0)
@@ -232,28 +235,3 @@ def _describe(error):
         else:
             lines.append(f"  {key}: {item['msg']} (got {item['input']!r})")
     return "\n".join(lines)
-
-
-def load(environ=None):
-    """Read and validate the settings; unset or empty means all defaults."""
-    raw = (os.environ if environ is None else environ).get(ENV_VAR, "")
-    if not raw.strip():
-        data = {}
-    else:
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise ConfigError(
-                f"Environment variable {ENV_VAR} is not valid JSON: {error}"
-            ) from None
-        if not isinstance(data, dict):
-            raise ConfigError(
-                f"Environment variable {ENV_VAR} must hold a JSON object, "
-                f"got {type(data).__name__}"
-            )
-    try:
-        return ObserverConfig.model_validate(data)
-    except ValidationError as error:
-        raise ConfigError(
-            f"Invalid settings in environment variable {ENV_VAR}:\n{_describe(error)}"
-        ) from None
