@@ -15,8 +15,8 @@
 """Dora node that keeps the arms' and cameras' recent samples and sends observations.
 
 An observation goes out as soon as every camera sent has a new frame, or on
-the tick when none has; each of its rows shows every input's sample nearest
-to the time the row asks for.
+the tick when none has; set to send on the tick, on every tick. Each of its
+rows shows every input's sample nearest to the time the row asks for.
 """
 
 from bisect import bisect_left, insort
@@ -310,6 +310,7 @@ def main():
     wired = set(node.node_config()["inputs"])
     _check_wiring(wired, settings)
     extra_types = settings.extra_types
+    on_tick = settings.send_on == "tick"
     source_time = SourceTime()
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
@@ -345,8 +346,9 @@ def main():
     prompt = None
     extras = {}
 
-    # The number of the next observation; the newest frame of each camera
-    # when the last one was sent; whether new frames sent one since the last tick.
+    # The number of the next observation; sending on frames, the newest frame
+    # of each camera when the last one was sent and whether new frames sent
+    # one since the last tick.
     observation_id = 0
     shown = {}
     sent_since_tick = False
@@ -537,7 +539,8 @@ def main():
                     continue
                 report_missing()
                 if sent_since_tick:
-                    # New frames sent one since the last tick.
+                    # New frames sent one since the last tick; sending on the
+                    # tick, frames never do, and every tick sends.
                     sent_since_tick = False
                 elif has_values():
                     send_observation()
@@ -654,7 +657,8 @@ def main():
                     ),
                 )
                 if (
-                    may_send()
+                    not on_tick
+                    and may_send()
                     and has_values()
                     and all(
                         buffers[name][-1].source_timestamp > shown.get(name, -1)

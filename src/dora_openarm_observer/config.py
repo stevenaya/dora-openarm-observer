@@ -65,6 +65,9 @@ class ObserverConfig(BaseModel):
     # Inputs passed on as they come, each named by its input: a simple value,
     # or a struct of simple values.
     extras: dict[str, SimpleType | dict[str, SimpleType]] = {}
+    # When observations are sent: "frames" as soon as every camera sent has a
+    # new frame, the tick only when none has; "tick" on every tick.
+    send_on: Literal["frames", "tick"] = "frames"
 
     @field_validator("arms")
     @classmethod

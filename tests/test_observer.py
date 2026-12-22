@@ -500,6 +500,14 @@ def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monke
     assert ceiling.shape == (4, 2, 3, 3)  # as captured again
 
 
+def frames(script, *cameras, at):
+    """Add a sample of every arm and a frame of each camera named, source time ``at``."""
+    for side in script.arms:
+        script.add(f"arm_{side}", arm(float(at)), {"timestamp": at})
+    for name in cameras:
+        script.add(name, camera(at), {"timestamp": at})
+
+
 def test_new_frames_of_every_camera_bring_an_observation_out_at_once(monkeypatch):
     """Without waiting for the tick; a tick sends only when the frames have not."""
     script = Script()
@@ -507,24 +515,44 @@ def test_new_frames_of_every_camera_bring_an_observation_out_at_once(monkeypatch
         "config", selection(cameras=["camera_ceiling", "camera_head_left"]), ATTEMPT
     )
     script.start()
-
-    def frames(*cameras, at):
-        for side in script.arms:
-            script.add(f"arm_{side}", arm(float(at)), {"timestamp": at})
-        for name in cameras:
-            script.add(name, camera(at), {"timestamp": at})
-
-    frames("camera_ceiling", "camera_head_left", at=1)  # both new: sent now
+    frames(script, "camera_ceiling", "camera_head_left", at=1)  # both new: sent now
     script.add("tick")  # nothing more
-    frames("camera_ceiling", at=2)  # the head camera brings none
+    frames(script, "camera_ceiling", at=2)  # the head camera brings none
     script.add("tick")  # so the tick sends
-    frames("camera_ceiling", "camera_head_left", at=3)  # both new again
+    frames(script, "camera_ceiling", "camera_head_left", at=3)  # both new again
     outputs = script.run(monkeypatch)
 
     assert [
         (source_times(value, "camera_ceiling"), source_times(value, "camera_head_left"))
         for value, _ in outputs
     ] == [([1], [1]), ([2], [1]), ([3], [3])]
+
+
+def test_sending_on_the_tick_every_tick_sends_and_frames_send_nothing(monkeypatch):
+    """Each observation shows the newest samples when its tick came, new frames or not."""
+    script = Script(send_on="tick")
+    script.add(
+        "config", selection(cameras=["camera_ceiling", "camera_head_left"]), ATTEMPT
+    )
+    script.start()
+    frames(script, "camera_ceiling", "camera_head_left", at=1)  # both new: not sent
+    frames(script, "camera_ceiling", "camera_head_left", at=2)  # nor now
+    script.add("tick")
+    frames(script, at=3)  # the arms only
+    script.add("tick")
+    script.add("tick")  # nothing new at all
+    frames(script, "camera_ceiling", at=4)
+    script.add("tick")
+    outputs = script.run(monkeypatch)
+
+    assert [
+        (
+            source_times(value, "camera_ceiling"),
+            source_times(value, "camera_head_left"),
+            qpos(value)[0][0],
+        )
+        for value, _ in outputs
+    ] == [([2], [2], 2.0), ([2], [2], 3.0), ([2], [2], 3.0), ([4], [2], 4.0)]
 
 
 def test_a_camera_without_new_frames_is_reported_once(monkeypatch, capsys):

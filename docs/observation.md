@@ -182,9 +182,12 @@ metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37", "timestamp"
 
 ### 1.8 `tick` input
 
-Any value. Connect it to a Dora timer at the cameras' rate
-(`dora/timer/millis/33`). It sends an observation when the frames have not
-(section 2), and it is when a silent camera or a missing prompt is noticed.
+Any value. Sending on frames (the default), connect it to a Dora timer at the
+cameras' rate (`dora/timer/millis/33`): it sends an observation when the frames
+have not (section 2). Sending on the tick (`"send_on": "tick"`), every tick
+sends one, and its rate is the observations' rate: give it a timer of its own
+with a period other than the cameras', and `queue_size: 1` (section 2). Either
+way the tick is when a silent camera or a missing prompt is noticed.
 
 ### 1.9 `observation` output
 
@@ -269,7 +272,7 @@ takes every Dora event:
 - **An extra**: checked against its declared type and kept for the next
   observations.
 - **`tick`**: notices silent cameras and a missing prompt (section 7), and
-  sends if the frames have not.
+  sends if the frames have not; sending on the tick, it sends.
 - **Dora `STOP`**: ends the loop.
 
 An observation may be sent only when all of these hold:
@@ -280,7 +283,7 @@ An observation may be sent only when all of these hold:
 4. every arm observed and every camera sent have a sample of this episode, and
    so has `task_prompt` when it is wired (section 3).
 
-Within those limits it is sent:
+Within those limits, by default (`"send_on": "frames"`), it is sent:
 
 - **On frames**: as soon as every camera sent has a frame newer than the
   newest it had at the last observation, by source time. The frame that
@@ -298,6 +301,25 @@ the newest.
 When an observation is sent, the newest frame of every camera, sent or not,
 counts as seen. A camera that is sent again later has to bring a new frame
 before the frames are complete.
+
+With `"send_on": "tick"`, frames send nothing and every tick sends, showing the
+newest samples at that moment. The observations then come at the tick's rate,
+however many cameras are sent and at whatever rates they run: a camera without
+a new frame shows its last one again, its age in `source_timestamp_ns`, while
+the arms' rows show their newest states. This is how observations come faster
+than the cameras, for asking the model more often than 30 times a second with
+fresh arm states. Give the observer a timer of its own: a Dora timer with the
+cameras' period is the same timer as theirs, whose ticks come just before their
+frames, so every observation would show the oldest frames. And give the input a
+queue of one, so that ticks do not pile up when building an observation takes
+longer than the period; the observations then slow down instead:
+
+```yaml
+inputs:
+  tick:
+    source: dora/timer/millis/10
+    queue_size: 1
+```
 
 Building an observation: the observation's time is the observer's clock at that
 moment. Each row asks for that time plus its offset, and every camera sent and

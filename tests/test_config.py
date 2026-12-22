@@ -30,6 +30,7 @@ def test_settings_default_unless_given_and_a_bad_one_stops_the_observer():
             "decode_workers": 4,
             "arms": ["right", "left"],
             "extras": {},
+            "send_on": "frames",
         }
     extras = {"phase": "int64", "grip": {"mode": "string", "open": "bool"}}
     settings = config.load(
@@ -55,6 +56,7 @@ def test_settings_default_unless_given_and_a_bad_one_stops_the_observer():
         ('{"extras": {"grip": {}}}', "at least one field"),
         ('{"extras": {"task_prompt": "string"}}', "input of the observer's own"),
         ('{"extras": {"camera_extra": "string"}}', "input of the observer's own"),
+        ('{"send_on": "arms"}', "send_on"),
     ):
         with pytest.raises(config.ConfigError, match=match):
             config.load({"OBSERVER": raw})

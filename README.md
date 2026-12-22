@@ -44,9 +44,12 @@ the row asks for.
   is wired, the episode's prompt has come; they show nothing from before. What
   belongs to an episode is decided by the time Dora says a message was sent,
   so a prompt or an answer that arrives before its Start still counts.
-- **When.** An observation goes out as soon as every camera sent has a new
-  frame; the `tick` sends one when the frames have not, for instance when a
-  camera falls silent. A silent camera is reported once in the log.
+- **When.** By default an observation goes out as soon as every camera sent
+  has a new frame; the `tick` sends one when the frames have not, for instance
+  when a camera falls silent. With `"send_on": "tick"` one goes out on every
+  tick instead, showing the newest samples at that time: the observations come
+  at the tick's rate, which may be above the cameras'. A silent camera is
+  reported once in the log.
 - **History.** Each input's samples are kept by the time they were taken. Each
   row asks for the observation's time plus its offset and shows every input's
   sample nearest to it; the rows report the times they ask for, and when each
@@ -75,9 +78,22 @@ does too, and the error names the key.
 | `decode_workers` | `4` | JPEG decode threads; an integer above 0 |
 | `arms` | `["right", "left"]` | The arms observed: `"right"` and/or `"left"`, each once, in any order (output is always right first). An arm left out may be wired; its state and status are ignored. |
 | `extras` | `{}` | Inputs passed on as they come: name -> `"bool"`, `"int64"`, `"float64"`, `"string"`, or an object of those for a struct. Each is wired as an input of that name. |
+| `send_on` | `"frames"` | When observations are sent: `"frames"`, as soon as every camera sent has a new frame, the tick only when none has; `"tick"`, on every tick. |
 
 ```sh
 export OBSERVER='{"decode_workers": 6, "extras": {"phase": "int64"}}'
+```
+
+Sending on the tick, the tick sets the observations' rate. Give the observer
+a timer of its own, with a period other than the cameras' (one with the same
+period is the same timer, and comes just before their frames), and a queue of
+one, so that ticks do not pile up when building an observation takes longer:
+
+```yaml
+  inputs:
+    tick:
+      source: dora/timer/millis/10
+      queue_size: 1
 ```
 
 What an observation holds is not a setting: it follows from what the model
