@@ -21,11 +21,12 @@ import pytest
 import yaml
 
 from dora_openarm_observer import config
-from dora_openarm_observer.settings import SettingsUnusable, load
+from dora_openarm_observer import main as observer
+from dora_openarm_observer.settings import load
 
 
-def settings(monkeypatch, tmp_path, own=None, args=(), env=None):
-    """Read the observer's settings: ``own`` its experiment section, None for no file."""
+def given(monkeypatch, tmp_path, own=None, env=None):
+    """Give the observer ``own`` as its experiment section (None for no file) and ``env``."""
     monkeypatch.setenv("DORA_NODE_CONFIG", "node_id: observer\n")
     if own is not None:
         path = tmp_path / "experiment.yaml"
@@ -33,6 +34,11 @@ def settings(monkeypatch, tmp_path, own=None, args=(), env=None):
         monkeypatch.setenv("OPENARM_CONFIG", str(path))
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
+
+
+def settings(monkeypatch, tmp_path, own=None, args=(), env=None):
+    """Read the observer's settings as given."""
+    given(monkeypatch, tmp_path, own, env)
     return load(config.ObserverConfig, list(args))
 
 
@@ -82,9 +88,12 @@ def test_settings_from_arguments_then_variables_then_the_experiment_file(
         ({"regions": {"camera_head": [2, 0, 2, 2]}}, "x0 < x1"),
     ],
 )
-def test_a_bad_setting_stops_the_observer(monkeypatch, tmp_path, own, match):
-    with pytest.raises(SettingsUnusable, match=match):
-        settings(monkeypatch, tmp_path, own=own)
+def test_a_bad_setting_ends_the_observer_with_its_error_alone(
+    monkeypatch, tmp_path, own, match
+):
+    given(monkeypatch, tmp_path, own)
+    with pytest.raises(SystemExit, match=match):
+        observer.main([])
 
 
 CAMERAS = ("camera_head_left", "camera_ceiling")
