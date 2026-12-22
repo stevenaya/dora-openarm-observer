@@ -133,6 +133,9 @@ class Script:
 
     def add(self, name, value=None, metadata=None):
         metadata = dict(metadata or {})
+        if name.startswith("camera_"):
+            # The camera node says how every frame is sent.
+            metadata.setdefault("encoding", "jpeg")
         if "timestamp" in metadata:
             self.sent = max(self.sent, to_ns(metadata["timestamp"]))
         else:

@@ -62,8 +62,10 @@ every input's sample nearest to the time the row asks for.
   sample nearest to it; the rows report the times they ask for, and when each
   sample shown was taken.
 - **Images.** Every input named `camera_…` is a camera: a new one only needs to
-  be wired. A frame of a camera sent is decoded to RGB, cut and resized as soon
-  as it comes, once. Cameras not sent are neither waited for nor decoded.
+  be wired. A frame is JPEG or raw (`bgr8`, `rgb8`), as its metadata says. A
+  frame of a camera sent is made into an RGB image, cut and resized as soon as it
+  comes, once; a raw frame needs no decoding and is cut before it is converted.
+  Cameras not sent are neither waited for nor made into images.
 - **Extras.** Inputs declared in the settings, each a simple value or a struct
   of them, are passed on in the observation's `extras` field: the episode's
   newest value, or null until one comes, and when it was sent.
@@ -82,7 +84,7 @@ does too, and the error names the key.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `decode_workers` | `4` | JPEG decode threads; an integer above 0 |
+| `decode_workers` | `4` | Threads that make the images; an integer above 0 |
 | `arms` | `["right", "left"]` | The arms observed: `"right"` and/or `"left"`, each once, in any order (output is always right first). An arm left out may be wired; its state and status are ignored. |
 | `extras` | `{}` | Inputs passed on as they come: name -> `"bool"`, `"int64"`, `"float64"`, `"string"`, or an object of those for a struct. Each is wired as an input of that name. |
 

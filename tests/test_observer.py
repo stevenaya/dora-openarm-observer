@@ -401,6 +401,17 @@ def a_frame_of_another_size_than_its_resize(script):
     script.samples(1)
 
 
+def a_frame(encoding, size):
+    def events(script):
+        script.add(
+            "camera_ceiling",
+            pa.array(np.zeros(size, dtype=np.uint8)),
+            {"encoding": encoding, "width": 3, "height": 2},
+        )
+
+    return events
+
+
 @pytest.mark.parametrize(
     ("events", "error", "match"),
     [
@@ -412,6 +423,9 @@ def a_frame_of_another_size_than_its_resize(script):
         # A camera is one that is wired: this script wires no left wrist camera.
         (a_camera_that_is_not_wired, ConfigError, "camera_wrist_left"),
         (a_frame_of_another_size_than_its_resize, ValueError, "camera_ceiling is 3x2"),
+        # A frame is JPEG, or raw of the size its metadata gives.
+        (a_frame("yuv420", 9), ValueError, "encoded as 'yuv420'"),
+        (a_frame("bgr8", 17), ValueError, "bgr8 frame of 17 bytes as 3x2"),
     ],
 )
 def test_what_the_observer_cannot_work_with_stops_it(monkeypatch, events, error, match):
@@ -481,6 +495,53 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
     red, green, blue = image.reshape(-1, 3).mean(axis=0)
     assert image.shape == (16, 16, 3) and blue > 200 and red < 50 and green < 50
     assert metadata["camera_side.encoding"] == "rgb8"
+
+
+def test_raw_frames_are_cut_and_resized_and_made_rgb(monkeypatch):
+    """A camera may send its frames raw, as the metadata says: no decoding."""
+    rng = np.random.default_rng(1)
+    bgr = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+    rgb = rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)
+    resize = {
+        "camera": "camera_ceiling",
+        "source": [64, 48],
+        "crop": [5, 3, 61, 45],
+        "size": [20, 14],
+        "interpolation": "area",
+    }
+    script = Script()
+    sent = ["camera_ceiling", "camera_head_left"]
+    script.add("config", selection(cameras=sent, resize=[resize]), ATTEMPT)
+    script.start()
+    for side in script.arms:
+        script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
+    for name, frame, encoding in (
+        ("camera_ceiling", bgr, "bgr8"),
+        ("camera_head_left", rgb, "rgb8"),
+    ):
+        script.add(
+            name,
+            pa.array(frame.reshape(-1)),
+            {
+                "timestamp": 1,
+                "encoding": encoding,
+                "width": frame.shape[1],
+                "height": frame.shape[0],
+            },
+        )
+    script.add("tick")
+
+    ((value, _),) = script.run(monkeypatch)
+    images = value.field("images").values
+    expected = cv2.resize(
+        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)[3:45, 5:61],
+        (20, 14),
+        interpolation=cv2.INTER_AREA,
+    )
+    assert np.array_equal(
+        images.field("camera_ceiling").to_numpy_ndarray()[0], expected
+    )
+    assert np.array_equal(images.field("camera_head_left").to_numpy_ndarray()[0], rgb)
 
 
 def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monkeypatch):

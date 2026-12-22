@@ -51,9 +51,12 @@ SILENCE_NS = 1_000_000_000
 class _Sample:
     """One message of an input, as it came, and what has been made of it."""
 
-    value: pa.Array
+    # An arm's state as it came; a camera's frame (see _camera_frame).
+    value: pa.Array | np.ndarray
     # When it was taken, in ns (see source_time.py).
     source_timestamp: int
+    # A camera frame's encoding: jpeg, bgr8 or rgb8.
+    encoding: str | None = None
     # A camera's image as sent, once decoded, and the resize it was made with.
     image: np.ndarray | None = None
     made_with: object = None
@@ -88,24 +91,59 @@ def _arm_state(value):
     return state
 
 
-def _decode_camera(name, encoded, resize):
-    """Decode one JPEG frame to RGB `[height, width, 3]` uint8; cut and resize it if asked."""
-    image = cv2.imdecode(encoded, cv2.IMREAD_COLOR_RGB)
-    if image is None:
-        raise ValueError(f"Failed to decode JPEG camera observation {name}")
+def _camera_frame(name, value, metadata):
+    """Return one camera message as it is kept, and its encoding.
+
+    The metadata says how the frame is sent: `jpeg` bytes are kept as they
+    came; a raw `bgr8` or `rgb8` frame of `height` x `width` pixels is copied
+    out of Dora's memory, which the camera can then use again at once.
+    """
+    encoding = metadata.get("encoding")
+    if encoding == "jpeg":
+        return value.to_numpy(), encoding
+    if encoding in ("bgr8", "rgb8"):
+        width, height = metadata.get("width"), metadata.get("height")
+        pixels = value.to_numpy()
+        if not (isinstance(width, int) and isinstance(height, int)) or (
+            pixels.size != width * height * 3
+        ):
+            raise ValueError(
+                f"{name} sent a {encoding} frame of {pixels.size} bytes as "
+                f"{width}x{height} pixels"
+            )
+        return pixels.reshape(height, width, 3).copy(), encoding
+    raise ValueError(
+        f"{name} sends frames encoded as {encoding!r}; the observer reads jpeg, "
+        "bgr8 and rgb8"
+    )
+
+
+def _decode_camera(name, frame, encoding, resize):
+    """Make one frame's RGB image `[height, width, 3]` uint8; cut and resize it if asked.
+
+    A JPEG frame is decoded; a raw one is cut first, so that only what is kept
+    is converted and resized.
+    """
+    if encoding == "jpeg":
+        frame = cv2.imdecode(frame, cv2.IMREAD_COLOR_RGB)
+        if frame is None:
+            raise ValueError(f"Failed to decode JPEG camera observation {name}")
+        encoding = "rgb8"
+    if resize is not None:
+        height, width = frame.shape[:2]
+        if [width, height] != resize.source:
+            raise ValueError(
+                f"{name} is {width}x{height}; the model's resize is for "
+                f"{resize.source[0]}x{resize.source[1]} frames"
+            )
+        x0, y0, x1, y1 = resize.crop
+        frame = frame[y0:y1, x0:x1]
+    if encoding == "bgr8":
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     if resize is None:
-        return image
-    height, width = image.shape[:2]
-    if [width, height] != resize.source:
-        raise ValueError(
-            f"{name} is {width}x{height}; the model's resize is for "
-            f"{resize.source[0]}x{resize.source[1]} frames"
-        )
-    x0, y0, x1, y1 = resize.crop
+        return frame
     return cv2.resize(
-        image[y0:y1, x0:x1],
-        tuple(resize.size),
-        interpolation=INTERPOLATION[resize.interpolation],
+        frame, tuple(resize.size), interpolation=INTERPOLATION[resize.interpolation]
     )
 
 
@@ -172,7 +210,7 @@ def _make_images(chosen, resize, decode_pool):
             sample,
             resize.get(name),
             decode_pool.submit(
-                _decode_camera, name, sample.value.to_numpy(), resize.get(name)
+                _decode_camera, name, sample.value, sample.encoding, resize.get(name)
             ),
         )
         for name, sample in todo.values()
@@ -628,7 +666,12 @@ def main():
                 )
 
             elif event_id in available:
-                sample = _Sample(event["value"], source_time.camera(event["metadata"]))
+                frame, encoding = _camera_frame(
+                    event_id, event["value"], event["metadata"]
+                )
+                sample = _Sample(
+                    frame, source_time.camera(event["metadata"]), encoding=encoding
+                )
                 if not keep(event_id, sample):
                     continue
                 heard[event_id] = time.monotonic_ns()
@@ -644,7 +687,7 @@ def main():
                 sample.decoding = (
                     resize,
                     decode_pool.submit(
-                        _decode_camera, event_id, sample.value.to_numpy(), resize
+                        _decode_camera, event_id, sample.value, encoding, resize
                     ),
                 )
     finally:

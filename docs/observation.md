@@ -24,7 +24,7 @@ Code map:
 | Direction | Name | Content |
 | --- | --- | --- |
 | input | `arm_right`, `arm_left` | The arm's state. |
-| input | every input named `camera_…` (`camera_wrist_right`, `camera_ceiling`, …) | One JPEG frame. |
+| input | every input named `camera_…` (`camera_wrist_right`, `camera_ceiling`, …) | One frame: JPEG, or raw `bgr8` or `rgb8`. |
 | input | `arm_right_status`, `arm_left_status` | The arm's status. |
 | input | `command` | Start or Stop. |
 | input | `task_prompt` | The task's text. |
@@ -69,12 +69,19 @@ camera-side/image`) and nothing else changes; the name is the one a model card
 uses for it. A camera the model does not read is simply not listed in the
 card's cameras, whichever arms there are.
 
-The value is one JPEG frame as a flat uint8 array. Only the cameras an
-observation shows are decoded (section 5); the frames of the others are kept as
-they came.
+The value is one frame as a flat uint8 array, in the encoding its metadata
+gives, read for every frame: no setting says it. A `jpeg` frame is kept as it
+came. A raw frame, `bgr8` or `rgb8`, is `height` x `width` x 3 bytes; it is
+copied out of Dora's memory as soon as it comes, so that the camera can use
+that memory again at once, however long the history the observer keeps. Any
+other encoding, or a raw frame of another size, stops the node with an error
+naming the camera. Only the cameras an observation shows are made into images
+(section 5).
 
 | Metadata key | Type | Meaning |
 | --- | --- | --- |
+| `encoding` | string | `jpeg`, `bgr8` or `rgb8`. |
+| `width`, `height` | int | A raw frame's size in pixels; not read for `jpeg`. |
 | `timestamp` | datetime | Dora's send time: the frame's source time (4.3); counts toward the latest send time. |
 
 ### 1.3 `arm_right_status`, `arm_left_status` inputs
@@ -425,10 +432,15 @@ equals the timestamp (and camera file name) the recorder stores for that sample.
 
 ## 5. Images
 
-A frame of a camera sent is decoded to RGB as soon as it comes, in one of the
-decode threads, and cut and resized as the selection in force asks. The result
-is kept with the sample, so each frame is decoded once however many rows and
-observations show it.
+A frame of a camera sent is made into its image as soon as it comes, in one of
+the decode threads: a JPEG frame is decoded to RGB, then cut and resized as the
+selection in force asks; a raw frame is cut first, so that only what is kept is
+converted to RGB (from `bgr8`) and resized. The image is kept with the sample,
+so each frame is made once however many rows and observations show it.
+
+A raw frame spares the decode: in a test on the evaluation machine, a frame reached an
+observation about 4 ms after the camera had it, against 6.5 to 15 ms for JPEG
+frames and the stereo camera's halves cut and encoded by a splitter.
 
 When an observation is built, the node takes the decoded image of each frame it
 shows. A frame that was not decoded yet (it came before the selection, or while
@@ -482,7 +494,9 @@ refuses the settings, a warning says that instead.
 - **An input that is neither the observer's own nor a declared extra** stops
   the node at startup.
 - **A frame of another size than its `resize`**, or a JPEG of a camera sent that
-  does not decode, stops the node when an observation shows it.
+  does not decode, stops the node when an observation shows it. A frame of an
+  encoding other than `jpeg`, `bgr8` or `rgb8`, or a raw frame whose bytes do not
+  match its `width` and `height`, stops it when it comes.
 - **Frames of one camera that change size** without a `resize` stop the node
   when one observation shows frames of both sizes; with a single image row the
   column's shape simply changes from one observation to the next.

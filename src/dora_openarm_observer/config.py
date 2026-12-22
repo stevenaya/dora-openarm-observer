@@ -59,7 +59,7 @@ class ObserverConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    # Persistent JPEG decode threads.
+    # Persistent threads that make the images.
     decode_workers: int = Field(default=4, gt=0)
     arms: list[Literal["right", "left"]] = ["right", "left"]
     # Inputs passed on as they come, each named by its input: a simple value,
