@@ -2,10 +2,9 @@
 
 A [Dora](https://dora-rs.ai/) node that turns the OpenArm arms' states and
 camera frames into observations for the policy node. It keeps each input's
-recent samples, and sends an observation as soon as every camera sent has a
-new frame. Each observation holds the history the model reads: rows of images
-and rows of state, each row showing every input's sample nearest to the time
-the row asks for.
+recent samples, and sends an observation on every tick. Each observation holds
+the history the model reads: rows of images and rows of state, each row showing
+every input's sample nearest to the time the row asks for.
 
 ## Usage
 
@@ -16,7 +15,10 @@ the row asks for.
     # Room for several observations; without it large ones are sent slowly.
     DORA_NODE_SHM_POOL_SIZE: '268435456'
   inputs:
-    tick: dora/timer/millis/33
+    # The observations' rate (see "When").
+    tick:
+      source: dora/timer/millis/10
+      queue_size: 1
     arm_right: arm-right/state
     arm_left: arm-left/state
     arm_right_status: arm-right/status
@@ -44,9 +46,14 @@ the row asks for.
   is wired, the episode's prompt has come; they show nothing from before. What
   belongs to an episode is decided by the time Dora says a message was sent,
   so a prompt or an answer that arrives before its Start still counts.
-- **When.** An observation goes out as soon as every camera sent has a new
-  frame; the `tick` sends one when the frames have not, for instance when a
-  camera falls silent. A silent camera is reported once in the log.
+- **When.** An observation goes out on every `tick`, showing the newest
+  samples at that time, so the tick's rate is the observations' rate and may be
+  above the cameras'. A camera without a new frame shows its last one again; one
+  silent for a second is reported once in the log. With a slow tick, a tick
+  may come just before the cameras' new frames and the observation shows the
+  older ones, a frame period late; a tick somewhat faster than the cameras keeps
+  that short. A queue of one keeps ticks from piling up when building an
+  observation takes longer than the period.
 - **History.** Each input's samples are kept by the time they were taken. Each
   row asks for the observation's time plus its offset and shows every input's
   sample nearest to it; the rows report the times they ask for, and when each

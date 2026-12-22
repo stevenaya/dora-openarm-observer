@@ -14,9 +14,8 @@
 
 """Dora node that keeps the arms' and cameras' recent samples and sends observations.
 
-An observation goes out as soon as every camera sent has a new frame, or on
-the tick when none has; each of its rows shows every input's sample nearest
-to the time the row asks for.
+An observation goes out on every tick; each of its rows shows every input's
+sample nearest to the time the row asks for.
 """
 
 from bisect import bisect_left, insort
@@ -345,11 +344,8 @@ def main():
     prompt = None
     extras = {}
 
-    # The number of the next observation; the newest frame of each camera
-    # when the last one was sent; whether new frames sent one since the last tick.
+    # The number of the next observation.
     observation_id = 0
-    shown = {}
-    sent_since_tick = False
 
     # When each camera last brought a frame, or the prompt was first waited
     # for (monotonic clock), and what was reported as missing until it comes.
@@ -385,7 +381,6 @@ def main():
         for samples in buffers.values():
             while samples and samples[0].source_timestamp <= ready_ns:
                 samples.popleft()
-        shown.clear()
         observation_id = 0
         # A new sample is expected from now on; the prompt is waited for
         # since the Start.
@@ -515,11 +510,6 @@ def main():
         metadata["episode_attempt_id"] = episode_attempt_id
         node.send_output("observation", output, metadata)
         observation_id += 1
-        # Every camera's newest frame counts as seen, sent or not: one sent
-        # again later has to bring a new frame to count as having one.
-        for name in available:
-            if buffers[name]:
-                shown[name] = buffers[name][-1].source_timestamp
 
     try:
         for event in node:
@@ -536,10 +526,7 @@ def main():
                 if not may_send():
                     continue
                 report_missing()
-                if sent_since_tick:
-                    # New frames sent one since the last tick.
-                    sent_since_tick = False
-                elif has_values():
+                if has_values():
                     send_observation()
 
             elif event_id == "config":
@@ -653,18 +640,6 @@ def main():
                         _decode_camera, event_id, sample.value.to_numpy(), resize
                     ),
                 )
-                if (
-                    may_send()
-                    and has_values()
-                    and all(
-                        buffers[name][-1].source_timestamp > shown.get(name, -1)
-                        for name in sent_cameras()
-                    )
-                ):
-                    # Every camera sent has a frame that came after the last
-                    # observation: send now rather than at the next tick.
-                    send_observation()
-                    sent_since_tick = True
     finally:
         decode_pool.shutdown(wait=True)
 
