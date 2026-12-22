@@ -255,7 +255,8 @@ type because the columns are nested in the `images` struct.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `timestamp` | int | The observation's time, set by the observer in place of Dora's send time: its clock when it began building it, before it waits for or runs any decode. Equals the last row's `timestamp_ns` in both tables. |
+| `reference_timestamp_ns` | int | The observation's time: the observer's clock when it began building it, before it waits for or runs any decode. Every row asks for it plus its offset; it equals the last row's `timestamp_ns` in both tables. The policy node counts the model's action rows from it. |
+| `timestamp` | datetime | Dora's send time. |
 | `episode_attempt_id` | string | From the Start; a task change replaces it. |
 | `episode_number` | int | From the Start or the task prompt. |
 | `state_parts` | list of strings | The arms the state lists are made of, right first: `["right", "left"]` with both arms. |
@@ -278,7 +279,7 @@ value: [{
               "state": {"qpos": [/* 16 values */], "qvel": [/* 16 values */], /* ... */},
               "source_timestamp_ns": {"right": 1700000000232000000, "left": 1700000000233000000}}]
 }]
-metadata: {"timestamp": 1700000000235000000,
+metadata: {"reference_timestamp_ns": 1700000000235000000,
            "episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37", "episode_number": 3,
            "state_parts": ["right", "left"], "state_part_sizes": [8, 8],
            "image_history_dt_ns": [-100000000, 0], "state_history_dt_ns": [0],

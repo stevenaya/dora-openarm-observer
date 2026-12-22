@@ -140,7 +140,7 @@ def test_an_observation_is_one_row_with_an_image_table_and_a_state_table(monkeyp
         "motor_status": ["OK"] * 16,
     }
     assert metadata == {
-        "timestamp": times[2],
+        "reference_timestamp_ns": times[2],
         "episode_number": 4,
         "episode_attempt_id": "attempt",
         "state_parts": ["right", "left"],

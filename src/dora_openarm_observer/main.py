@@ -285,7 +285,7 @@ def _build_output(buffers, timestamp, chosen, cameras, arms, decode_pool, extra)
         [*extra.values(), images, states], [*extra, "images", "states"]
     )
     metadata = {
-        "timestamp": timestamp,
+        "reference_timestamp_ns": timestamp,
         "state_parts": list(parts),
         "state_part_sizes": list(parts.values()),
         "image_history_dt_ns": list(chosen.image_history_dt_ns),
