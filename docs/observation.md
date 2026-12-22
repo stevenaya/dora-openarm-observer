@@ -184,8 +184,8 @@ metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37", "timestamp"
 
 Any value. Every tick sends an observation (section 2), so its rate is the
 observations' rate; it is also when a silent camera or a missing prompt is
-noticed. Connect it to a Dora timer, somewhat faster than the cameras, with a
-queue of one (section 2).
+noticed. Connect it to a Dora timer faster than the cameras, with a queue of
+one (section 2).
 
 ### 1.9 `observation` output
 
@@ -288,11 +288,12 @@ camera without a new frame shows its last one again, its age in
 tick faster than the cameras, the model can be asked more often than 30 times a
 second with fresh arm states.
 
-With a slow tick, a tick may come just before the cameras' new frames, and the
-observation shows the older ones, up to a frame period late; a tick somewhat
-faster than the cameras keeps that delay short. A queue of one keeps ticks from
-piling up when building an observation takes longer than the period; the
-observations then slow down instead:
+A tick at the cameras' rate can keep a fixed phase to their frames, for
+instance just before them, and then every observation shows the frames of the
+period before. A tick faster than the cameras avoids that lasting delay and
+sends a new frame within one tick period of its coming. A queue of one keeps
+ticks from piling up when building an observation takes longer than the period;
+the observations then slow down instead:
 
 ```yaml
 inputs:
