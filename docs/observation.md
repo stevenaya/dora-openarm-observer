@@ -42,8 +42,11 @@ declared extra stops it.
 All times are Unix-epoch nanoseconds on this machine's wall clock
 (`time.time_ns()`). The arms, the cameras, the UI and the policy node have to
 use the same clock: the nodes run on one machine. Dora gives every message the
-time it was sent, the metadata `timestamp`; section 3 decides by it which
-episode a value belongs to.
+time it was sent, the metadata `timestamp`. The observer reads it on every
+message and keeps the latest one seen, a time it has certainly reached: an arm's
+answer counts as received then (1.3). Section 3 decides by send times which
+episode a value belongs to. The metadata table of every input below lists
+`timestamp`, with what else it means for that input.
 
 ### 1.1 `arm_right`, `arm_left` inputs
 
@@ -52,6 +55,11 @@ The value is the arm's `state`: a length-one Arrow struct of lists with at least
 array is not accepted. The `bus` field (CAN counters) is left out of
 observations; every other field is passed on with its own name and type. The two
 arms have to report the same fields.
+
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `observation_timestamp` | int | When the arm node read the state: the sample's source time (4.3). |
+| `timestamp` | datetime | Dora's send time. The sample's source time when the first arm sample of the process has no `observation_timestamp` (4.3); counts toward the latest send time. |
 
 ### 1.2 Camera inputs
 
@@ -65,6 +73,10 @@ The value is one JPEG frame as a flat uint8 array. Only the cameras an
 observation shows are decoded (section 5); the frames of the others are kept as
 they came.
 
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | datetime | Dora's send time: the frame's source time (4.3); counts toward the latest send time. |
+
 ### 1.3 `arm_right_status`, `arm_left_status` inputs
 
 The first element of the value is the status as a string. `started` and
@@ -75,6 +87,11 @@ counts for an episode when its `episode_attempt_id` is the Start's, a new one
 for every Start, also when it arrives before the Start; the arm is ready from
 when its answer was received (section 3). Other statuses are applied whatever
 their metadata.
+
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `episode_attempt_id` | string | The Start the answer belongs to. |
+| `timestamp` | datetime | The Start's, passed on; only counts toward the latest send time. |
 
 For inference the arm node runs without its align mode (`--no-align`), and its
 answer to a Start is `started`. `aligned` comes only in align mode, used for the
@@ -94,19 +111,21 @@ The first element of the value is a string.
 | `quit` | End the episode and the node. |
 | anything else | Ignored. |
 
-Metadata of `start`:
-
-| Key | Type | Meaning |
+| Metadata key | Type | Meaning |
 | --- | --- | --- |
-| `episode_attempt_id` | string, required | Names the episode. A Start without it, or with an empty one, stops the node with an error. |
-| `episode_number` | int, optional | Passed on in the observation metadata; kept from before when absent (0 until one is given). |
+| `episode_attempt_id` | string, required with `start` | Names the episode. A Start without it, or with an empty one, stops the node with an error. |
+| `episode_number` | int, optional with `start` | Passed on in the observation metadata; kept from before when absent (0 until one is given). |
+| `timestamp` | datetime | Dora's send time: with `start`, the start of the episode; counts toward the latest send time. |
 
 ### 1.5 `task_prompt` input
 
-The first element of the value is the task's text. Its metadata may carry
-`episode_number` and `episode_attempt_id`; both replace the ones the
-observations carry. A new `episode_attempt_id` without a Start is a task change
-(section 3).
+The first element of the value is the task's text.
+
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | datetime | Dora's send time: decides the episode the prompt belongs to; counts toward the latest send time. |
+| `episode_attempt_id` | string, optional | Replaces the id the observations carry. Another id than the Start's is a task change (section 3). |
+| `episode_number` | int, optional | Replaces the number the observations carry. |
 
 When `task_prompt` is wired, no observation of an episode is sent before a
 prompt sent at or after its Start has come: each episode shows its own prompt.
@@ -130,6 +149,10 @@ Every message is a length-one Arrow array of the declared type; any other
 stops the node with an error naming the input. A name may not be one of the
 observer's own inputs, nor start with `arm_` or `camera_`. A declared extra that
 is not wired is reported at startup and stays null.
+
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | datetime | Dora's send time: the value counts for the episode when sent at or after the Start, and is shown as its `source_timestamp_ns`; counts toward the latest send time. |
 
 Observations are not held back for extras. Each one shows its newest value sent
 at or after the episode's Start, or null of its type. The field holds two
@@ -169,6 +192,11 @@ observer, a camera named twice, or a `resize` that does not fit its source or na
 a camera that is not sent stops the node. A later `config` takes effect with the
 next observation.
 
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `episode_attempt_id` | string | The Start the config is for. Observations go out only while it is the last Start's. |
+| `timestamp` | int | Set by the policy node to when it published the config, in place of Dora's send time; only counts toward the latest send time. |
+
 ```js
 // config: two cameras, the ceiling one cut to its centre square and resized;
 // images now and 100 ms earlier, the current state only
@@ -177,14 +205,19 @@ value:    [{"cameras": ["camera_ceiling", "camera_wrist_right"],
             "state_history_dt_ns": [0],
             "resize": [{"camera": "camera_ceiling", "source": [960, 600], "crop": [180, 0, 780, 600],
                         "size": [224, 224], "interpolation": "area"}]}]
-metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37", "timestamp": 1700000000020000000}
+metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37",
+           "timestamp": 1700000000020000000}   // set by the policy node
 ```
 
 ### 1.8 `tick` input
 
-Any value. Every tick sends an observation (section 2), so its rate is the
-observations' rate; it is also when a silent camera or a missing prompt is
-noticed. Connect it to a Dora timer, with a queue of one (section 2).
+The value is not read. Every tick sends an observation (section 2), so its rate
+is the observations' rate; it is also when a silent camera or a missing prompt
+is noticed. Connect it to a Dora timer, with a queue of one (section 2).
+
+| Metadata key | Type | Meaning |
+| --- | --- | --- |
+| `timestamp` | datetime | Dora's send time; only counts toward the latest send time. |
 
 ### 1.9 `observation` output
 
@@ -222,7 +255,7 @@ type because the columns are nested in the `images` struct.
 
 | Key | Type | Meaning |
 | --- | --- | --- |
-| `timestamp` | int | The observation's time: the observer's clock when it began building it, before it waits for or runs any decode. Equals the last row's `timestamp_ns` in both tables. |
+| `timestamp` | int | The observation's time, set by the observer in place of Dora's send time: its clock when it began building it, before it waits for or runs any decode. Equals the last row's `timestamp_ns` in both tables. |
 | `episode_attempt_id` | string | From the Start; a task change replaces it. |
 | `episode_number` | int | From the Start or the task prompt. |
 | `state_parts` | list of strings | The arms the state lists are made of, right first: `["right", "left"]` with both arms. |
