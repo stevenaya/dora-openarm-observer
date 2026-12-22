@@ -438,9 +438,10 @@ selection in force asks; a raw frame is cut first, so that only what is kept is
 converted to RGB (from `bgr8`) and resized. The image is kept with the sample,
 so each frame is made once however many rows and observations show it.
 
-A raw frame spares the decode: in a test on the evaluation machine, a frame reached an
-observation about 4 ms after the camera had it, against 6.5 to 15 ms for JPEG
-frames and the stereo camera's halves cut and encoded by a splitter.
+A raw frame spares the decode: in a test on the evaluation machine, a frame
+reached an observation 4.6 to 4.8 ms after the camera had it, its copy out of
+Dora's memory included, against 6.5 to 15 ms for JPEG frames and the stereo
+camera's halves cut and encoded by a splitter.
 
 When an observation is built, the node takes the decoded image of each frame it
 shows. A frame that was not decoded yet (it came before the selection, or while
