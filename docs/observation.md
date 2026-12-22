@@ -195,7 +195,7 @@ next observation.
 | Metadata key | Type | Meaning |
 | --- | --- | --- |
 | `episode_attempt_id` | string | The Start the config is for. Observations go out only while it is the last Start's. |
-| `timestamp` | int | Set by the policy node to when it published the config, in place of Dora's send time; only counts toward the latest send time. |
+| `timestamp` | datetime | Dora's send time; only counts toward the latest send time. |
 
 ```js
 // config: two cameras, the ceiling one cut to its centre square and resized;
@@ -206,7 +206,7 @@ value:    [{"cameras": ["camera_ceiling", "camera_wrist_right"],
             "resize": [{"camera": "camera_ceiling", "source": [960, 600], "crop": [180, 0, 780, 600],
                         "size": [224, 224], "interpolation": "area"}]}]
 metadata: {"episode_attempt_id": "3f2b8c1e9a4d4f6fb7a05c2d8e1f9a37",
-           "timestamp": 1700000000020000000}   // set by the policy node
+           "timestamp": datetime(2023, 11, 14, 22, 13, 20, 20000, tzinfo=timezone.utc)}
 ```
 
 ### 1.8 `tick` input
