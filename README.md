@@ -50,10 +50,10 @@ every input's sample nearest to the time the row asks for.
   samples at that time, so the tick's rate is the observations' rate and may be
   above the cameras'. A camera without a new frame shows its last one again; one
   silent for a second is reported once in the log. A tick at the cameras' rate
-  can keep a fixed phase to their frames, for instance just before them, and
-  then every observation shows the frames of the period before; a tick faster
-  than the cameras avoids that lasting delay and sends a new frame within one
-  tick period of its coming. A queue of one keeps ticks from piling up when
+  may settle at a phase where every observation shows the frames of the period
+  before. The cameras' own Dora timer makes this likely: the cameras take a
+  frame on its tick, the frame arrives after that tick, and the observer can
+  send it only at the next one. A queue of one keeps ticks from piling up when
   building an observation takes longer than the period.
 - **History.** Each input's samples are kept by the time they were taken. Each
   row asks for the observation's time plus its offset and shows every input's
