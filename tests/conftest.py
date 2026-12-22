@@ -125,9 +125,9 @@ class Script:
     the latest given before it.
     """
 
-    def __init__(self, arms=("right", "left"), extras=None, wired=()):
+    def __init__(self, arms=("right", "left"), extras=None, wired=(), regions=None):
         self.arms, self.events, self.outputs = arms, [], []
-        self.extras, self.wired = extras or {}, set(wired)
+        self.extras, self.wired, self.regions = extras or {}, set(wired), regions or {}
         self.clock = 0  # the observer's monotonic clock, in ns
         self.sent = 0  # the send time of the latest message, in ns
 
@@ -200,9 +200,12 @@ class Script:
             monkeypatch.setattr(observer.time, "time_ns", lambda: next(clock))
         monkeypatch.setattr(observer.time, "monotonic_ns", lambda: script.clock)
         monkeypatch.setattr(observer.dora, "Node", lambda: Node(self.events))
-        monkeypatch.setenv(
-            "OBSERVER", json.dumps({"arms": list(self.arms), "extras": self.extras})
-        )
+        settings = {
+            "arms": list(self.arms),
+            "extras": self.extras,
+            "regions": self.regions,
+        }
+        monkeypatch.setenv("OBSERVER", json.dumps(settings))
         observer.main()
         return self.outputs
 

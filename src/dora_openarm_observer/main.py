@@ -55,8 +55,10 @@ class _Sample:
     value: pa.Array | np.ndarray
     # When it was taken, in ns (see source_time.py).
     source_timestamp: int
-    # A camera frame's encoding: jpeg, bgr8 or rgb8.
+    # A camera frame's encoding: jpeg, bgr8 or rgb8, and the region of it the
+    # model reads (None: all of it).
     encoding: str | None = None
+    region: list | None = None
     # A camera's image as sent, once decoded, and the resize it was made with.
     image: np.ndarray | None = None
     made_with: object = None
@@ -118,17 +120,26 @@ def _camera_frame(name, value, metadata):
     )
 
 
-def _decode_camera(name, frame, encoding, resize):
-    """Make one frame's RGB image `[height, width, 3]` uint8; cut and resize it if asked.
+def _make_image(name, sample, resize):
+    """Make a camera sample's RGB image `[height, width, 3]` uint8: its region, cut and resized if asked.
 
     A JPEG frame is decoded; a raw one is cut first, so that only what is kept
     is converted and resized.
     """
+    frame, encoding, region = sample.value, sample.encoding, sample.region
     if encoding == "jpeg":
         frame = cv2.imdecode(frame, cv2.IMREAD_COLOR_RGB)
         if frame is None:
             raise ValueError(f"Failed to decode JPEG camera observation {name}")
         encoding = "rgb8"
+    if region is not None:
+        height, width = frame.shape[:2]
+        x0, y0, x1, y1 = region
+        if x1 > width or y1 > height:
+            raise ValueError(
+                f"{name}'s region {region} lies outside its {width}x{height} frames"
+            )
+        frame = frame[y0:y1, x0:x1]
     if resize is not None:
         height, width = frame.shape[:2]
         if [width, height] != resize.source:
@@ -192,8 +203,8 @@ def _source_times(chosen):
 def _make_images(chosen, resize, decode_pool):
     """Give every chosen frame its image, made with the camera's current resize.
 
-    A decode started when the frame came is waited for; a frame not decoded
-    yet, or decoded for another resize, is decoded now, all in parallel.
+    An image started when the frame came is waited for; one not made yet, or
+    made for another resize, is made now, all in parallel.
     """
     todo = {}
     for name, samples in chosen.items():
@@ -209,9 +220,7 @@ def _make_images(chosen, resize, decode_pool):
         (
             sample,
             resize.get(name),
-            decode_pool.submit(
-                _decode_camera, name, sample.value, sample.encoding, resize.get(name)
-            ),
+            decode_pool.submit(_make_image, name, sample, resize.get(name)),
         )
         for name, sample in todo.values()
     ]
@@ -354,6 +363,11 @@ def _check_wiring(wired, settings):
             f"Inputs {unknown} are wired to the observer but are neither its own "
             "inputs nor extras declared in OBSERVER"
         )
+    unwired = sorted(set(settings.regions) - wired)
+    if unwired:
+        raise config.ConfigError(
+            f"Regions are set for {unwired}, which are not wired to the observer"
+        )
     for name in sorted(set(settings.extras) - wired):
         print(
             f"WARNING: extra {name} is declared but not wired; it stays null",
@@ -374,7 +388,7 @@ def main():
     cv2.setNumThreads(1)
     decode_pool = ThreadPoolExecutor(
         max_workers=settings.decode_workers,
-        thread_name_prefix="observer-jpeg",
+        thread_name_prefix="observer-images",
     )
 
     # The recent samples of every input, oldest first: the configured arms'
@@ -670,7 +684,10 @@ def main():
                     event_id, event["value"], event["metadata"]
                 )
                 sample = _Sample(
-                    frame, source_time.camera(event["metadata"]), encoding=encoding
+                    frame,
+                    source_time.camera(event["metadata"]),
+                    encoding=encoding,
+                    region=settings.regions.get(event_id),
                 )
                 if not keep(event_id, sample):
                     continue
@@ -682,13 +699,11 @@ def main():
                     continue
                 if event_id not in sent_cameras():
                     continue
-                # Decoded in the background, ready by the time it is shown.
+                # Made in the background, ready by the time it is shown.
                 resize = chosen.resize_by_camera.get(event_id)
                 sample.decoding = (
                     resize,
-                    decode_pool.submit(
-                        _decode_camera, event_id, sample.value, encoding, resize
-                    ),
+                    decode_pool.submit(_make_image, event_id, sample, resize),
                 )
     finally:
         decode_pool.shutdown(wait=True)

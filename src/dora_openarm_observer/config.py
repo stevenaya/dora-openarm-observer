@@ -65,6 +65,9 @@ class ObserverConfig(BaseModel):
     # Inputs passed on as they come, each named by its input: a simple value,
     # or a struct of simple values.
     extras: dict[str, SimpleType | dict[str, SimpleType]] = {}
+    # The region of a camera's frames the model reads, x0, y0, x1, y1 in
+    # pixels; the model's resize counts from it. A camera without: all of it.
+    regions: dict[str, list[int]] = {}
 
     @field_validator("arms")
     @classmethod
@@ -81,6 +84,19 @@ class ObserverConfig(BaseModel):
                 raise ValueError(f"{name!r} is an input of the observer's own")
             if isinstance(kind, dict) and not kind:
                 raise ValueError(f"{name!r} must have at least one field")
+        return value
+
+    @field_validator("regions")
+    @classmethod
+    def _camera_regions(cls, value):
+        for name, region in value.items():
+            if not name.startswith("camera_"):
+                raise ValueError(f"{name!r} is no camera input, named camera_...")
+            if len(region) != 4:
+                raise ValueError(f"{name!r} must be [x0, y0, x1, y1]")
+            x0, y0, x1, y1 = region
+            if not (0 <= x0 < x1 and 0 <= y0 < y1):
+                raise ValueError(f"{name!r} must have 0 <= x0 < x1 and 0 <= y0 < y1")
         return value
 
     @property

@@ -274,71 +274,61 @@ def test_a_task_change_renames_the_attempt_and_keeps_the_rest(monkeypatch):
 
 
 def test_a_value_counts_for_the_episode_it_was_sent_in(monkeypatch):
-    """Dora does not keep the order of different outputs: send times decide."""
+    """Dora keeps no order between outputs: their send times, datetimes, decide."""
+    day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    def at(us):
+        return day + datetime.timedelta(microseconds=us)
+
+    def ns(us):
+        return to_ns(at(us))
+
     script = Script(arms=("right",))
-    script.add(
-        "config", selection(cameras=["camera_ceiling"], images=(-10, 0)), attempt("a")
-    )
+
+    def samples(us):
+        script.add("arm_right", arm(float(us)), {"timestamp": at(us)})
+        script.add("camera_ceiling", camera(us), {"timestamp": at(us)})
+        script.add("tick", None, {"timestamp": at(us)})
+
+    config = selection(cameras=["camera_ceiling"], images=(-10_000, 0))
+    script.add("config", config, attempt("a"))
     # The UI's prompt, sent after the Start, and the arm's answer come first.
-    # The answer passes the Start's metadata on: its send time, rounded down.
-    script.add("task_prompt", pa.array(["pick"]), {**attempt("a"), "timestamp": 101})
+    # The answer passes the Start's metadata on: its send time, 1 us earlier
+    # after conversions.
     script.add(
-        "arm_right_status", pa.array(["started"]), {**attempt("a"), "timestamp": 99}
+        "task_prompt", pa.array(["pick"]), {**attempt("a"), "timestamp": at(101)}
     )
-    script.add("command", pa.array(["start"]), {**attempt("a"), "timestamp": 100})
+    script.add(
+        "arm_right_status", pa.array(["started"]), {**attempt("a"), "timestamp": at(99)}
+    )
+    script.add("command", pa.array(["start"]), {**attempt("a"), "timestamp": at(100)})
     # Sent before the arm was ready, late: neither is shown, nor renames anything.
-    script.add("camera_ceiling", camera(100), {"timestamp": 100})
-    script.add("task_prompt", pa.array(["old"]), {**attempt("z"), "timestamp": 90})
-    script.samples(103)
+    script.add("camera_ceiling", camera(100), {"timestamp": at(100)})
+    script.add("task_prompt", pa.array(["old"]), {**attempt("z"), "timestamp": at(90)})
+    samples(103)
     script.add("command", pa.array(["stop"]))
     # The next Start clears the prompt: nothing is sent until its own comes.
+    script.add("config", config, attempt("b"))
+    script.start(**attempt("b"), timestamp=at(200))
+    samples(201)
     script.add(
-        "config", selection(cameras=["camera_ceiling"], images=(-10, 0)), attempt("b")
+        "task_prompt", pa.array(["place"]), {**attempt("b"), "timestamp": at(202)}
     )
-    script.start(**attempt("b"), timestamp=200)
-    script.samples(201)
-    script.add("task_prompt", pa.array(["place"]), {**attempt("b"), "timestamp": 202})
-    script.samples(203)
+    samples(203)
 
-    outputs = script.run(monkeypatch, times=[110, 210])
+    outputs = script.run(monkeypatch, times=[ns(110), ns(210)])
     assert [
         (value.field("task_prompt")[0].as_py(), metadata["episode_attempt_id"])
         for value, metadata in outputs
     ] == [("pick", "a"), ("place", "b")]
-    # Rows ask for 100 and 110, then 200 and 210.
+    # Rows ask for 100 and 110 us, then 200 and 210 us.
     assert [source_times(value, "camera_ceiling") for value, _ in outputs] == [
-        [103, 103],
-        [201, 203],
+        [ns(103), ns(103)],
+        [ns(201), ns(203)],
     ]
-
-
-def test_send_times_given_as_datetimes_decide_the_same(monkeypatch):
-    """Dora gives every message its send time as a datetime, microseconds apart."""
-    day = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
-
-    def at(us):
-        return {"timestamp": day + datetime.timedelta(microseconds=us)}
-
-    script = Script(arms=("right",))
-    script.add("config", selection(cameras=["camera_ceiling"]), {**ATTEMPT, **at(0)})
-    # The prompt, sent after the Start, comes first; so does the arm's answer,
-    # with the Start's send time passed on, 1 us earlier after conversions.
-    script.add("task_prompt", pa.array(["pick"]), {**ATTEMPT, **at(3)})
-    script.add("arm_right_status", pa.array(["started"]), {**ATTEMPT, **at(1)})
-    script.add("command", pa.array(["start"]), {**ATTEMPT, **at(2)})
-    # Sent before the Start, late: not this episode's prompt.
-    script.add("task_prompt", pa.array(["old"]), {**ATTEMPT, **at(1)})
-    script.add("arm_right", arm(1.0), at(5))
-    script.add("camera_ceiling", camera(1), at(6))
-    script.add("tick", None, at(7))
-
-    ((value, metadata),) = script.run(monkeypatch, times=[to_ns(at(7)["timestamp"])])
-    assert value.field("task_prompt").to_pylist() == ["pick"]
-    assert source_times(value, "camera_ceiling") == [to_ns(at(6)["timestamp"])]
-    assert rows(value, "states")[0]["source_timestamp_ns"] == {
-        "right": to_ns(at(5)["timestamp"])
+    assert rows(outputs[0][0], "states")[-1]["source_timestamp_ns"] == {
+        "right": ns(103)
     }
-    assert metadata["reference_timestamp_ns"] == to_ns(at(7)["timestamp"])
 
 
 def test_extras_are_passed_on_with_their_declared_types(monkeypatch):
@@ -401,6 +391,23 @@ def a_frame_of_another_size_than_its_resize(script):
     script.samples(1)
 
 
+def a_region_of(name, wire):
+    def events(script):
+        script.regions = {name: [0, 0, 2, 2]}
+        script.wired = set(wire)
+
+    return events
+
+
+def a_region_beyond_its_frame(script):
+    script.regions = {"camera_ceiling": [0, 0, 4, 2]}
+    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
+    script.start()
+    script.add("arm_right", arm(1.0), {"timestamp": 1})
+    script.add("camera_ceiling", camera(1), {"timestamp": 1})  # 3x2 pixels
+    script.add("tick")
+
+
 def a_frame(encoding, size):
     def events(script):
         script.add(
@@ -426,6 +433,13 @@ def a_frame(encoding, size):
         # A frame is JPEG, or raw of the size its metadata gives.
         (a_frame("yuv420", 9), ValueError, "encoded as 'yuv420'"),
         (a_frame("bgr8", 17), ValueError, "bgr8 frame of 17 bytes as 3x2"),
+        # A region is of a camera wired, and lies in its frames.
+        (a_region_of("camera_head", ()), ConfigError, "camera_head.*not wired"),
+        (
+            a_region_beyond_its_frame,
+            ValueError,
+            "region .0, 0, 4, 2. lies outside its 3x2",
+        ),
     ],
 )
 def test_what_the_observer_cannot_work_with_stops_it(monkeypatch, events, error, match):
@@ -435,18 +449,18 @@ def test_what_the_observer_cannot_work_with_stops_it(monkeypatch, events, error,
         script.run(monkeypatch)
 
 
-def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
+def test_frames_become_the_images_the_model_reads(monkeypatch):
+    """JPEG or raw, whole or a region: RGB, cut and resized as the config says."""
     rng = np.random.default_rng(0)
-    frames = {
-        name: cv2.resize(
-            rng.integers(0, 256, (12, 16, 3), dtype=np.uint8),
-            (64, 48),
-            interpolation=cv2.INTER_CUBIC,
-        )
-        for name in ("camera_ceiling", "camera_head_left")
-    }
+
+    def smooth(height, width):
+        small = rng.integers(0, 256, (height // 4, width // 4, 3), dtype=np.uint8)
+        return cv2.resize(small, (width, height), interpolation=cv2.INTER_CUBIC)
+
+    ceiling, stereo = jpeg(smooth(48, 64)), jpeg(smooth(8, 32))  # two 16x8 halves
     blue = np.zeros((16, 16, 3), dtype=np.uint8)
-    blue[..., 0] = 255  # OpenCV encodes from blue, green, red.
+    blue[..., 0] = 255  # OpenCV orders blue, green, red.
+    bgr, rgb = rng.integers(0, 256, (2, 48, 64, 3), dtype=np.uint8)
     resize = [
         {
             "camera": "camera_ceiling",
@@ -455,93 +469,93 @@ def test_images_are_rgb_and_cut_and_resized_as_the_config_says(monkeypatch):
             "size": [20, 14],
             "interpolation": "area",
         },
+        # The model's resize counts from the camera's region.
         {
-            "camera": "camera_head_left",
-            "source": [64, 48],
-            "crop": [0, 6, 64, 42],
-            "size": [24, 18],
+            "camera": "camera_head_right",
+            "source": [16, 8],
+            "crop": [2, 0, 16, 8],
+            "size": [7, 4],
             "interpolation": "linear",
         },
+        {
+            "camera": "camera_wrist_right",
+            "source": [64, 48],
+            "crop": [5, 3, 61, 45],
+            "size": [20, 14],
+            "interpolation": "area",
+        },
     ]
-    # camera_side is a camera because it is wired as one: no list names it.
-    sent = ["camera_ceiling", "camera_head_left", "camera_side"]
-    script = Script()
+    sent = [
+        "camera_ceiling",
+        "camera_head_left",
+        "camera_head_right",
+        "camera_side",
+        "camera_wrist_left",
+        "camera_wrist_right",
+    ]
+    # A stereo camera's frame, wired to two cameras, each reading its half.
+    regions = {"camera_head_left": [0, 0, 16, 8], "camera_head_right": [16, 0, 32, 8]}
+    decoded = []
+    imdecode = observer.cv2.imdecode
+
+    def counted(*args):
+        decoded.append(1)
+        return imdecode(*args)
+
+    monkeypatch.setattr(observer.cv2, "imdecode", counted)
+    script = Script(regions=regions)
     script.add("config", selection(cameras=sent, resize=resize), ATTEMPT)
     script.start()
     for side in script.arms:
         script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
-    for name, image in frames.items():
-        script.add(name, jpeg(image), {"timestamp": 1})
+    script.add("camera_ceiling", ceiling, {"timestamp": 1})
+    script.add("camera_head_left", stereo, {"timestamp": 1})
+    script.add("camera_head_right", stereo, {"timestamp": 1})
+    # camera_side is a camera because it is wired as one: no list names it.
     script.add("camera_side", jpeg(blue), {"timestamp": 1})
+    for name, frame, encoding in (
+        ("camera_wrist_right", bgr, "bgr8"),
+        ("camera_wrist_left", rgb, "rgb8"),
+    ):
+        raw = {"timestamp": 1, "encoding": encoding, "width": 64, "height": 48}
+        script.add(name, pa.array(frame.reshape(-1)), raw)
     # Not sent: neither waited for nor decoded, whatever it brings.
-    script.add(
-        "camera_head_right", pa.array(b"no jpeg", type=pa.uint8()), {"timestamp": 1}
-    )
+    script.add("camera_back", pa.array(b"no jpeg", type=pa.uint8()), {"timestamp": 1})
     script.add("tick")
 
     ((value, metadata),) = script.run(monkeypatch)
     images = value.field("images").values
     assert images.type.names[1:-1] == sent
-    for item, algorithm in zip(resize, (cv2.INTER_AREA, cv2.INTER_LINEAR)):
-        name = item["camera"]
-        x0, y0, x1, y1 = item["crop"]
-        decoded = cv2.imdecode(jpeg(frames[name]).to_numpy(), cv2.IMREAD_COLOR_RGB)
-        expected = cv2.resize(
-            decoded[y0:y1, x0:x1], tuple(item["size"]), interpolation=algorithm
-        )
-        assert np.array_equal(images.field(name).to_numpy_ndarray()[0], expected)
-    # Not named in resize: as the camera delivered it, in RGB order.
-    image = images.field("camera_side").to_numpy_ndarray()[0]
-    red, green, blue = image.reshape(-1, 3).mean(axis=0)
-    assert image.shape == (16, 16, 3) and blue > 200 and red < 50 and green < 50
-    assert metadata["camera_side.encoding"] == "rgb8"
 
+    def image(name):
+        return images.field(name).to_numpy_ndarray()[0]
 
-def test_raw_frames_are_cut_and_resized_and_made_rgb(monkeypatch):
-    """A camera may send its frames raw, as the metadata says: no decoding."""
-    rng = np.random.default_rng(1)
-    bgr = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
-    rgb = rng.integers(0, 256, (6, 8, 3), dtype=np.uint8)
-    resize = {
-        "camera": "camera_ceiling",
-        "source": [64, 48],
-        "crop": [5, 3, 61, 45],
-        "size": [20, 14],
-        "interpolation": "area",
-    }
-    script = Script()
-    sent = ["camera_ceiling", "camera_head_left"]
-    script.add("config", selection(cameras=sent, resize=[resize]), ATTEMPT)
-    script.start()
-    for side in script.arms:
-        script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
-    for name, frame, encoding in (
-        ("camera_ceiling", bgr, "bgr8"),
-        ("camera_head_left", rgb, "rgb8"),
-    ):
-        script.add(
-            name,
-            pa.array(frame.reshape(-1)),
-            {
-                "timestamp": 1,
-                "encoding": encoding,
-                "width": frame.shape[1],
-                "height": frame.shape[0],
-            },
-        )
-    script.add("tick")
+    def made(frame, crop, size, interpolation):
+        x0, y0, x1, y1 = crop
+        return cv2.resize(frame[y0:y1, x0:x1], size, interpolation=interpolation)
 
-    ((value, _),) = script.run(monkeypatch)
-    images = value.field("images").values
-    expected = cv2.resize(
-        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)[3:45, 5:61],
-        (20, 14),
-        interpolation=cv2.INTER_AREA,
-    )
+    def rgb_of(encoded):
+        return imdecode(encoded.to_numpy(), cv2.IMREAD_COLOR_RGB)
+
+    area, linear = cv2.INTER_AREA, cv2.INTER_LINEAR
     assert np.array_equal(
-        images.field("camera_ceiling").to_numpy_ndarray()[0], expected
+        image("camera_ceiling"), made(rgb_of(ceiling), (5, 3, 61, 45), (20, 14), area)
     )
-    assert np.array_equal(images.field("camera_head_left").to_numpy_ndarray()[0], rgb)
+    halves = rgb_of(stereo)
+    assert np.array_equal(image("camera_head_left"), halves[:, :16])
+    assert np.array_equal(
+        image("camera_head_right"), made(halves[:, 16:], (2, 0, 16, 8), (7, 4), linear)
+    )
+    rgb_wrist = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    assert np.array_equal(
+        image("camera_wrist_right"), made(rgb_wrist, (5, 3, 61, 45), (20, 14), area)
+    )
+    assert np.array_equal(image("camera_wrist_left"), rgb)
+    red, green, blue_mean = image("camera_side").reshape(-1, 3).mean(axis=0)
+    assert blue_mean > 200 and red < 50 and green < 50
+    assert metadata["camera_side.encoding"] == "rgb8"
+    # The cameras sent were decoded, and only they.
+    assert len(decoded) == 4
 
 
 def test_a_config_change_keeps_every_cameras_frames_and_makes_them_its_way(monkeypatch):
