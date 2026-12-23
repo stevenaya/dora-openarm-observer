@@ -692,7 +692,7 @@ def main(args=None):
                 )
                 sample = _Sample(
                     frame,
-                    source_time.camera(event["metadata"]),
+                    source_time.camera(event_id, event["metadata"]),
                     encoding=encoding,
                     region=settings.regions.get(event_id),
                 )

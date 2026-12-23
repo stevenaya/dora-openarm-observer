@@ -112,7 +112,8 @@ naming the camera. Only the cameras an observation shows are made into images
 | --- | --- | --- |
 | `encoding` | string | `jpeg`, `bgr8` or `rgb8`. |
 | `width`, `height` | int | A raw frame's size in pixels; not read for `jpeg`. |
-| `timestamp` | datetime | Dora's send time: the frame's source time (4.3); counts toward the latest send time. |
+| `observation_timestamp` | int, optional | When the camera driver took the frame, as `dora-openarm-camera` gives it: the frame's source time (4.3). |
+| `timestamp` | datetime | Dora's send time. The frame's source time when the camera's first frame has no `observation_timestamp` (4.3); counts toward the latest send time. |
 
 ### 1.3 `arm_right_status`, `arm_left_status` inputs
 
@@ -460,7 +461,10 @@ for; what each shows is in `source_timestamp_ns`.
 The source time of a sample is computed by `source_time.py`, which is
 byte-identical in `dora-openarm-dataset-recorder`:
 
-- a camera frame: the message `timestamp`;
+- a camera frame: `observation_timestamp`, when the camera driver took it, if
+  the camera's first frame carries it, otherwise `timestamp`, the send time;
+  each camera for itself, for the life of the process. A later frame of that
+  camera without that field stops the node.
 - an arm state: `observation_timestamp` when the first arm sample of the
   process carries it, otherwise `timestamp`, for both arms and for the life of
   the process. A later sample without that field stops the node.
