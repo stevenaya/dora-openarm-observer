@@ -86,6 +86,10 @@ arguments. `arms`, `extras` and `regions` are JSON in an argument or variable
 and YAML in the experiment file. An unknown key, a wrong type or an invalid
 value stops the node at startup with an error that names the key.
 
+With an experiment file, give all of the node's settings there, and none as
+arguments or environment variables in the dataflow: those come first and would
+override the file without a word.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `decode_workers` | `4` | Threads that make the images; an integer above 0 |
