@@ -70,35 +70,6 @@ camera-side/image`) and nothing else changes; the name is the one a model card
 uses for it. A camera the model does not read is simply not listed in the
 card's cameras, whichever arms there are.
 
-The setting `regions` gives, for a camera, the part of its frames the model
-reads: `[x0, y0, x1, y1]` in pixels. The model's `resize` counts from that
-region, so its `source` is the region's size, as for the images the model was
-trained on, and the model needs to know nothing of what else the frame holds. A
-stereo camera's frame holds both eyes side by side: wired to two cameras, each
-reads its half. A camera without a region is read whole. A region set for an
-input that is not wired stops the node at startup; one that does not fit in its
-camera's frames stops it when an observation shows it.
-
-```yaml
-inputs:
-  camera_head_left: camera-head-stereo/image
-  camera_head_right: camera-head-stereo/image
-```
-
-```yaml
-# The experiment file that OPENARM_CONFIG names
-nodes:
-  observer:
-    regions:
-      camera_head_left: [0, 0, 1280, 720]
-      camera_head_right: [1280, 0, 2560, 720]
-
-# or the node's argument
-args: >-
-  --regions '{"camera_head_left": [0, 0, 1280, 720],
-              "camera_head_right": [1280, 0, 2560, 720]}'
-```
-
 The value is one frame as a flat uint8 array, in the encoding its metadata
 gives, read for every frame: no setting says it. A `jpeg` frame is kept as it
 came. A raw frame, `bgr8` or `rgb8`, is `height` x `width` x 3 bytes; it is

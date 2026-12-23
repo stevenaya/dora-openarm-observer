@@ -391,23 +391,6 @@ def a_frame_of_another_size_than_its_resize(script):
     script.samples(1)
 
 
-def a_region_of(name, wire):
-    def events(script):
-        script.regions = {name: [0, 0, 2, 2]}
-        script.wired = set(wire)
-
-    return events
-
-
-def a_region_beyond_its_frame(script):
-    script.regions = {"camera_ceiling": [0, 0, 4, 2]}
-    script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)
-    script.start()
-    script.add("arm_right", arm(1.0), {"timestamp": 1})
-    script.add("camera_ceiling", camera(1), {"timestamp": 1})  # 3x2 pixels
-    script.add("tick")
-
-
 def a_frame(encoding, size):
     def events(script):
         script.add(
@@ -433,13 +416,6 @@ def a_frame(encoding, size):
         # A frame is JPEG, or raw of the size its metadata gives.
         (a_frame("yuv420", 9), ValueError, "encoded as 'yuv420'"),
         (a_frame("bgr8", 17), ValueError, "bgr8 frame of 17 bytes as 3x2"),
-        # A region is of a camera wired, and lies in its frames.
-        (a_region_of("camera_head", ()), ConfigError, "camera_head.*not wired"),
-        (
-            a_region_beyond_its_frame,
-            ValueError,
-            "region .0, 0, 4, 2. lies outside its 3x2",
-        ),
     ],
 )
 def test_what_the_observer_cannot_work_with_stops_it(monkeypatch, events, error, match):
@@ -450,14 +426,14 @@ def test_what_the_observer_cannot_work_with_stops_it(monkeypatch, events, error,
 
 
 def test_frames_become_the_images_the_model_reads(monkeypatch):
-    """JPEG or raw, whole or a region: RGB, cut and resized as the config says."""
+    """JPEG or raw: RGB, cut and resized as the config says."""
     rng = np.random.default_rng(0)
 
     def smooth(height, width):
         small = rng.integers(0, 256, (height // 4, width // 4, 3), dtype=np.uint8)
         return cv2.resize(small, (width, height), interpolation=cv2.INTER_CUBIC)
 
-    ceiling, stereo = jpeg(smooth(48, 64)), jpeg(smooth(8, 32))  # two 16x8 halves
+    ceiling, head = jpeg(smooth(48, 64)), jpeg(smooth(8, 16))
     blue = np.zeros((16, 16, 3), dtype=np.uint8)
     blue[..., 0] = 255  # OpenCV orders blue, green, red.
     bgr, rgb = rng.integers(0, 256, (2, 48, 64, 3), dtype=np.uint8)
@@ -469,7 +445,6 @@ def test_frames_become_the_images_the_model_reads(monkeypatch):
             "size": [20, 14],
             "interpolation": "area",
         },
-        # The model's resize counts from the camera's region.
         {
             "camera": "camera_head_right",
             "source": [16, 8],
@@ -493,8 +468,6 @@ def test_frames_become_the_images_the_model_reads(monkeypatch):
         "camera_wrist_left",
         "camera_wrist_right",
     ]
-    # A stereo camera's frame, wired to two cameras, each reading its half.
-    regions = {"camera_head_left": [0, 0, 16, 8], "camera_head_right": [16, 0, 32, 8]}
     decoded = []
     imdecode = observer.cv2.imdecode
 
@@ -503,14 +476,15 @@ def test_frames_become_the_images_the_model_reads(monkeypatch):
         return imdecode(*args)
 
     monkeypatch.setattr(observer.cv2, "imdecode", counted)
-    script = Script(regions=regions)
+    script = Script()
     script.add("config", selection(cameras=sent, resize=resize), ATTEMPT)
     script.start()
     for side in script.arms:
         script.add(f"arm_{side}", arm(1.0), {"timestamp": 1})
     script.add("camera_ceiling", ceiling, {"timestamp": 1})
-    script.add("camera_head_left", stereo, {"timestamp": 1})
-    script.add("camera_head_right", stereo, {"timestamp": 1})
+    # One camera as captured, another resized another way.
+    script.add("camera_head_left", head, {"timestamp": 1})
+    script.add("camera_head_right", head, {"timestamp": 1})
     # camera_side is a camera because it is wired as one: no list names it.
     script.add("camera_side", jpeg(blue), {"timestamp": 1})
     for name, frame, encoding in (
@@ -541,10 +515,9 @@ def test_frames_become_the_images_the_model_reads(monkeypatch):
     assert np.array_equal(
         image("camera_ceiling"), made(rgb_of(ceiling), (5, 3, 61, 45), (20, 14), area)
     )
-    halves = rgb_of(stereo)
-    assert np.array_equal(image("camera_head_left"), halves[:, :16])
+    assert np.array_equal(image("camera_head_left"), rgb_of(head))
     assert np.array_equal(
-        image("camera_head_right"), made(halves[:, 16:], (2, 0, 16, 8), (7, 4), linear)
+        image("camera_head_right"), made(rgb_of(head), (2, 0, 16, 8), (7, 4), linear)
     )
     rgb_wrist = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     assert np.array_equal(

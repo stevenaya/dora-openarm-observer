@@ -65,9 +65,7 @@ every input's sample nearest to the time the row asks for.
   be wired. A frame is JPEG or raw (`bgr8`, `rgb8`), as its metadata says. A
   frame of a camera sent is made into an RGB image, cut and resized as soon as it
   comes, once; a raw frame needs no decoding and is cut before it is converted.
-  Cameras not sent are neither waited for nor made into images. The setting
-  `regions` gives the part of a camera's frames the model reads, such as one
-  half of a stereo camera's frame; the model's resize counts from it.
+  Cameras not sent are neither waited for nor made into images.
 - **Extras.** Inputs declared in the settings, each a simple value or a struct
   of them, are passed on in the observation's `extras` field: the episode's
   newest value, or null until one comes, and when it was sent.
@@ -82,8 +80,8 @@ Each startup setting is taken from the node's arguments (`--decode-workers 6`),
 else its environment variables (`OBSERVER_DECODE_WORKERS=6`), else the
 experiment file that `OPENARM_CONFIG` names (under `nodes:` and the node's id in
 the dataflow), else the default. `dora-openarm-observer --help` lists the
-arguments. `arms`, `extras` and `regions` are JSON in an argument or variable
-and YAML in the experiment file. An unknown key, a wrong type or an invalid
+arguments. `arms` and `extras` are JSON in an argument or variable and YAML in
+the experiment file. An unknown key, a wrong type or an invalid
 value stops the node at startup with an error that names the key.
 
 With an experiment file, give all of the node's settings there, and none as
@@ -95,21 +93,9 @@ override the file without a word.
 | `decode_workers` | `4` | Threads that make the images; an integer above 0 |
 | `arms` | `["right", "left"]` | The arms observed: `"right"` and/or `"left"`, each once, in any order (output is always right first). An arm left out may be wired; its state and status are ignored. |
 | `extras` | `{}` | Inputs passed on as they come: name -> `"bool"`, `"int64"`, `"float64"`, `"string"`, or an object of those for a struct. Each is wired as an input of that name. |
-| `regions` | `{}` | The part of a camera's frames the model reads: camera input -> `[x0, y0, x1, y1]` in pixels. The model's resize counts from it; a camera without one is read whole. |
 
 ```yaml
 args: --decode-workers 6 --extras '{"phase": "int64"}'
-```
-
-A stereo camera's frame wired to two cameras, `camera_head_left` and
-`camera_head_right`, each reading its half, in the experiment file:
-
-```yaml
-nodes:
-  observer:
-    regions:
-      camera_head_left: [0, 0, 1280, 720]
-      camera_head_right: [1280, 0, 2560, 720]
 ```
 
 What an observation holds is not a setting: it follows from what the model

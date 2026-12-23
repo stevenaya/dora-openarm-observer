@@ -49,7 +49,6 @@ def test_settings_from_arguments_then_variables_then_the_experiment_file(
         "decode_workers": 4,
         "arms": ["right", "left"],
         "extras": {},
-        "regions": {},
     }
     extras = {"phase": "int64", "grip": {"mode": "string", "open": "bool"}}
     given = settings(
@@ -59,11 +58,11 @@ def test_settings_from_arguments_then_variables_then_the_experiment_file(
         args=["--decode-workers", "8"],
         env={
             "OBSERVER_DECODE_WORKERS": "6",
-            "OBSERVER_REGIONS": '{"camera_head": [0, 0, 2, 2]}',
+            "OBSERVER_ARMS": '["right"]',
         },
     )
-    assert (given.decode_workers, given.arms) == (8, ["left"])
-    assert given.regions == {"camera_head": [0, 0, 2, 2]}
+    # Arguments over variables over the file; the extras from the file alone.
+    assert (given.decode_workers, given.arms) == (8, ["right"])
     assert given.extra_types == {
         "phase": pa.int64(),
         "grip": pa.struct([("mode", pa.string()), ("open", pa.bool_())]),
@@ -82,10 +81,6 @@ def test_settings_from_arguments_then_variables_then_the_experiment_file(
         ({"extras": {"grip": {}}}, "at least one field"),
         ({"extras": {"task_prompt": "string"}}, "input of the observer's own"),
         ({"extras": {"camera_extra": "string"}}, "input of the observer's own"),
-        # A region is x0 < x1, y0 < y1, of a camera input.
-        ({"regions": {"head": [0, 0, 2, 2]}}, "no camera input"),
-        ({"regions": {"camera_head": [0, 0, 2]}}, "x0, y0, x1, y1"),
-        ({"regions": {"camera_head": [2, 0, 2, 2]}}, "x0 < x1"),
     ],
 )
 def test_a_bad_setting_ends_the_observer_with_its_error_alone(

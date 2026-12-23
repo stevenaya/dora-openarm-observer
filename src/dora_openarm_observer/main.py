@@ -56,10 +56,8 @@ class _Sample:
     value: pa.Array | np.ndarray
     # When it was taken, in ns (see source_time.py).
     source_timestamp: int
-    # A camera frame's encoding: jpeg, bgr8 or rgb8, and the region of it the
-    # model reads (None: all of it).
+    # A camera frame's encoding: jpeg, bgr8 or rgb8.
     encoding: str | None = None
-    region: list | None = None
     # A camera's image as sent, once decoded, and the resize it was made with.
     image: np.ndarray | None = None
     made_with: object = None
@@ -122,25 +120,17 @@ def _camera_frame(name, value, metadata):
 
 
 def _make_image(name, sample, resize):
-    """Make a camera sample's RGB image `[height, width, 3]` uint8: its region, cut and resized if asked.
+    """Make a camera sample's RGB image `[height, width, 3]` uint8, cut and resized if asked.
 
     A JPEG frame is decoded; a raw one is cut first, so that only what is kept
     is converted and resized.
     """
-    frame, encoding, region = sample.value, sample.encoding, sample.region
+    frame, encoding = sample.value, sample.encoding
     if encoding == "jpeg":
         frame = cv2.imdecode(frame, cv2.IMREAD_COLOR_RGB)
         if frame is None:
             raise ValueError(f"Failed to decode JPEG camera observation {name}")
         encoding = "rgb8"
-    if region is not None:
-        height, width = frame.shape[:2]
-        x0, y0, x1, y1 = region
-        if x1 > width or y1 > height:
-            raise ValueError(
-                f"{name}'s region {region} lies outside its {width}x{height} frames"
-            )
-        frame = frame[y0:y1, x0:x1]
     if resize is not None:
         height, width = frame.shape[:2]
         if [width, height] != resize.source:
@@ -362,12 +352,7 @@ def _check_wiring(wired, settings):
     if unknown:
         raise config.ConfigError(
             f"Inputs {unknown} are wired to the observer but are neither its own "
-            "inputs nor extras declared in OBSERVER"
-        )
-    unwired = sorted(set(settings.regions) - wired)
-    if unwired:
-        raise config.ConfigError(
-            f"Regions are set for {unwired}, which are not wired to the observer"
+            "inputs nor extras declared in its settings"
         )
     for name in sorted(set(settings.extras) - wired):
         print(
@@ -694,7 +679,6 @@ def main(args=None):
                     frame,
                     source_time.camera(event_id, event["metadata"]),
                     encoding=encoding,
-                    region=settings.regions.get(event_id),
                 )
                 if not keep(event_id, sample):
                     continue

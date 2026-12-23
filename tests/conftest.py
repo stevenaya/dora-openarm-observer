@@ -138,9 +138,9 @@ class Script:
     the latest given before it.
     """
 
-    def __init__(self, arms=("right", "left"), extras=None, wired=(), regions=None):
+    def __init__(self, arms=("right", "left"), extras=None, wired=()):
         self.arms, self.events, self.outputs = arms, [], []
-        self.extras, self.wired, self.regions = extras or {}, set(wired), regions or {}
+        self.extras, self.wired = extras or {}, set(wired)
         self.clock = 0  # the observer's monotonic clock, in ns
         self.sent = 0  # the send time of the latest message, in ns
 
@@ -219,8 +219,6 @@ class Script:
                 json.dumps(list(self.arms)),
                 "--extras",
                 json.dumps(self.extras),
-                "--regions",
-                json.dumps(self.regions),
             ]
         )
         return self.outputs
