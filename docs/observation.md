@@ -116,16 +116,18 @@ The first element of the value is a string.
 | Value | Effect |
 | --- | --- |
 | `start` | Begin an episode. |
-| `resume` | Begin an episode the arms do not answer. |
+| `resume` | Begin an episode the arms do not answer (section 3). |
 | `stop`, `intervene` | End the episode; the node waits for the next Start. |
 | `quit` | End the episode and the node. |
 | anything else | Ignored. |
 
+A Start, in this document, is a `start` or a `resume`.
+
 | Metadata key | Type | Meaning |
 | --- | --- | --- |
-| `episode_attempt_id` | string, required with `start` | Names the episode. A Start without it, or with an empty one, stops the node with an error. |
-| `episode_number` | int, optional with `start` | Passed on in the observation metadata; kept from before when absent (0 until one is given). |
-| `timestamp` | datetime | Dora's send time: with `start`, the start of the episode; counts toward the latest send time. |
+| `episode_attempt_id` | string, required with a Start | Names the episode. A Start without it, or with an empty one, stops the node with an error. |
+| `episode_number` | int, optional with a Start | Passed on in the observation metadata; kept from before when absent (0 until one is given). |
+| `timestamp` | datetime | Dora's send time: with a Start, the start of the episode; counts toward the latest send time. |
 
 ### 1.5 `task_prompt` input
 
@@ -328,7 +330,8 @@ An observation may be sent only when all of these hold:
 
 1. an episode is running;
 2. the `config` held is the one for the last Start;
-3. every configured arm has answered that Start with a ready status;
+3. every configured arm has answered that Start with a ready status or, after
+   a `resume`, is ready (section 3);
 4. every arm observed and every camera sent have a sample of this episode, and
    so has `task_prompt` when it is wired (section 3).
 
@@ -366,7 +369,7 @@ that are not, and stacks the rows.
 
 ## 3. Episodes
 
-An episode begins with `start`, which names it with its `episode_attempt_id`;
+An episode begins with a Start, which names it with its `episode_attempt_id`;
 every observation carries that id.
 
 **What belongs to an episode is decided by send time.** Dora keeps the order of
@@ -378,15 +381,14 @@ arrived; nothing is dropped for arriving early.
 | Value | Counts from |
 | --- | --- |
 | `task_prompt`, extras | the Start's send time |
-| an arm's ready answer | carrying the Start's `episode_attempt_id` (1.3); the arm is ready from when the answer was received |
+| an arm's ready answer | carrying the Start's `episode_attempt_id` (1.3); the arm is ready from when the answer was received. After a `resume`: any ready status, see below |
 | arm states and camera frames | when every configured arm is ready: the latest of those times |
 
 A Start therefore clears the previous episode's prompt and extras without
 dropping anything: they were sent before it. Arm answers to an earlier Start
-carry its id. Samples taken
-before every arm was ready are dropped once it is, and later arrivals of such
-samples are ignored, so the first observation shows nothing of the trajectory
-the arms took to get ready. The observation count starts at 0 then.
+carry its id. Samples taken before every arm was ready are dropped once it is,
+and later arrivals of such samples are ignored, so the first observation shows
+nothing of the trajectory the arms took to get ready. The observation count starts at 0 then.
 
 The `config` for the Start may come before or after it. One sent for another
 attempt is held but sends nothing.
