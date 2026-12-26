@@ -89,21 +89,24 @@ naming the camera. Only the cameras an observation shows are made into images
 ### 1.3 `arm_right_status`, `arm_left_status` inputs
 
 The first element of the value is the status as a string. `started` and
-`aligned` mean the arm is ready. The arm answers a Start with a copy of that
-command's metadata, the Start's `timestamp` included, so the answer appears
-sent at the Start's time. An arm's change from not ready to ready therefore
-counts for an episode when its `episode_attempt_id` is the Start's, a new one
-for every Start, also when it arrives before the Start; the arm is ready from
-when its answer was received (section 3). Other statuses are applied whatever
-their metadata.
+`aligned` mean the arm is ready. The arm answers a `start` with a copy of that
+command's metadata, its `timestamp` included, so the answer appears sent at
+the time of the `start`. An arm's change from not ready to ready therefore
+counts for an episode begun with `start` when its `episode_attempt_id` is that
+command's, a new one every time, also when it arrives before the command; the
+arm is ready from when its answer was received (section 3). Other statuses are
+applied whatever their metadata.
+
+The arm does not answer a `resume`. In an episode begun with one, a ready
+status counts whatever `episode_attempt_id` it carries (section 3).
 
 | Metadata key | Type | Meaning |
 | --- | --- | --- |
-| `episode_attempt_id` | string | The Start the answer belongs to. |
-| `timestamp` | datetime | The Start's, passed on; only counts toward the latest send time. |
+| `episode_attempt_id` | string | The `start` the answer belongs to. |
+| `timestamp` | datetime | That command's, passed on; only counts toward the latest send time. |
 
 For inference the arm node runs without its align mode (`--no-align`), and its
-answer to a Start is `started`. `aligned` comes only in align mode, used for the
+answer to a `start` is `started`. `aligned` comes only in align mode, used for the
 initial alignment when collecting data: after `started` the arm is moved step by
 step to the first commanded position, then reports `aligned`. The observer
 sends from `started` on; it could not wait for `aligned`, because the commands
@@ -395,17 +398,20 @@ attempt is held but sends nothing.
 
 A change between `started` and `aligned` keeps the arm ready. A status that is
 not ready stops the observations; when the arm answers ready again, with the
-Start's id, the history begins again from that answer and the count restarts.
+id of the `start`, the history begins again from that answer and the count
+restarts.
 
 A `resume` begins an episode as a `start` does: it needs its own
 `episode_attempt_id` and selection, and the count restarts. The arms do not
 answer it. An arm whose last status is ready counts as ready from when the
-Resume was sent, whatever id that status carries; an arm that is not ready is
-waited for, and counts from its next ready status.
+Resume was sent, whatever id that status carries; an arm that is not ready,
+then or later in the episode, is waited for, and counts from its next ready
+status, whatever its id.
 
 A task change is a `task_prompt` with another `episode_attempt_id`, without a
 Start. The observations carry the new id from then on; the selection, the
-arms' answers and the history stay. The arms still answer with the Start's id.
+arms' answers and the history stay. The arms still answer with the id of the
+last `start`.
 
 `stop`, `intervene` and `quit` end the episode. Nothing is sent until the next
 Start.
