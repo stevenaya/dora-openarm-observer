@@ -34,7 +34,9 @@ from .settings import SettingsUnusable, load
 from .source_time import SourceTime, to_ns
 
 
-START_COMMANDS = {"start"}
+START_COMMANDS = {"start", "resume"}
+# A Start the arms do not answer: they stay as they are.
+RESUME_COMMANDS = {"resume"}
 STOP_COMMANDS = {"stop", "intervene", "quit"}
 READY_STATUSES = {"started", "aligned"}
 # A wired input whose name starts so is a camera.
@@ -397,6 +399,7 @@ def main(args=None):
     # episode when it was sent at or after the Start, wherever it arrived.
     started_attempt_id = None
     episode_active = False
+    resumed = False
     start_ns = ready_ns = None
     episode_number = 0
     episode_attempt_id = None
@@ -439,6 +442,10 @@ def main(args=None):
         # It is ready from when its answer was received at the latest.
         if attempt_id == started_attempt_id:
             return received_ns
+        # A Resume is not answered: an arm that is ready is so from the
+        # Resume on, or from its status when that came later.
+        if resumed:
+            return max(received_ns, start_ns)
         return None
 
     def begin_history():
@@ -596,9 +603,10 @@ def main(args=None):
                         or not episode_attempt_id
                     ):
                         raise RuntimeError(
-                            "A start command needs episode_attempt_id in its metadata"
+                            f"A {command} command needs episode_attempt_id in its metadata"
                         )
                     episode_active = True
+                    resumed = command in RESUME_COMMANDS
                     start_ns = _sent_ns(event)
                     episode_number = int(
                         event["metadata"].get("episode_number", episode_number)

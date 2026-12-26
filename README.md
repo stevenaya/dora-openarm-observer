@@ -43,9 +43,11 @@ every input's sample nearest to the time the row asks for.
 - **Episodes.** `start` on `command` begins one and must name it with
   `episode_attempt_id`; `stop`, `intervene` and `quit` end it. Observations
   begin once every arm has answered the Start as ready and, when `task_prompt`
-  is wired, the episode's prompt has come; they show nothing from before. What
-  belongs to an episode is decided by the time Dora says a message was sent,
-  so a prompt or an answer that arrives before its Start still counts.
+  is wired, the episode's prompt has come; they show nothing from before.
+  `resume` begins one as `start` does, without an answer from the arms: an arm
+  that is ready counts as ready from the Resume on. What belongs to an episode
+  is decided by the time Dora says a message was sent, so a prompt or an
+  answer that arrives before its Start still counts.
 - **When.** An observation goes out on every `tick`, showing the newest
   samples at that time, so the tick's rate is the observations' rate and may be
   above the cameras'. A camera without a new frame shows its last one again; one

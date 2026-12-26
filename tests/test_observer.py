@@ -245,6 +245,41 @@ def test_a_start_sends_once_its_config_and_its_arms_are_there(monkeypatch, arms)
     assert ("camera_wrist_left" in rows(value, "images")[0]) == ("left" in arms)
 
 
+def test_a_resume_begins_an_episode_the_arms_do_not_answer(monkeypatch):
+    script = Script()
+    first, second, third = attempt("0"), attempt("1"), attempt("2")
+    script.add("config", selection(), first)
+    script.start(timestamp=100, **first)
+    script.samples(110)
+    script.add("command", pa.array(["intervene"]))
+    script.samples(150)  # the arms move by hand, still ready
+
+    script.add("config", selection(), second)
+    script.add("command", pa.array(["resume"]), {**second, "timestamp": 200})
+    script.add("tick")  # nothing from before the Resume is shown
+    script.samples(210)
+    script.add("command", pa.array(["intervene"]))
+
+    # An arm that is not ready at the Resume is waited for.
+    script.add("arm_left_status", pa.array(["stopped"]))
+    script.add("config", selection(), third)
+    script.add("command", pa.array(["resume"]), {**third, "timestamp": 300})
+    script.samples(310)
+    script.add("arm_left_status", pa.array(["started"]), {"timestamp": 320})
+    script.samples(330)
+
+    outputs = script.run(monkeypatch)
+    assert [
+        (qpos(value), metadata["episode_attempt_id"]) for value, metadata in outputs
+    ] == [
+        ([[110.0] * 16], "0"),
+        ([[210.0] * 16], "1"),
+        ([[330.0] * 16], "2"),
+    ]
+    # Each Resume counts its observations from 0, as a Start does.
+    assert [value.field("id").to_pylist() for value, _ in outputs] == [[0]] * 3
+
+
 def test_a_task_change_renames_the_attempt_and_keeps_the_rest(monkeypatch):
     script = Script()
     script.add("config", selection(cameras=["camera_ceiling"]), ATTEMPT)

@@ -116,6 +116,7 @@ The first element of the value is a string.
 | Value | Effect |
 | --- | --- |
 | `start` | Begin an episode. |
+| `resume` | Begin an episode the arms do not answer. |
 | `stop`, `intervene` | End the episode; the node waits for the next Start. |
 | `quit` | End the episode and the node. |
 | anything else | Ignored. |
@@ -393,6 +394,12 @@ attempt is held but sends nothing.
 A change between `started` and `aligned` keeps the arm ready. A status that is
 not ready stops the observations; when the arm answers ready again, with the
 Start's id, the history begins again from that answer and the count restarts.
+
+A `resume` begins an episode as a `start` does: it needs its own
+`episode_attempt_id` and selection, and the count restarts. The arms do not
+answer it. An arm whose last status is ready counts as ready from when the
+Resume was sent, whatever id that status carries; an arm that is not ready is
+waited for, and counts from its next ready status.
 
 A task change is a `task_prompt` with another `episode_attempt_id`, without a
 Start. The observations carry the new id from then on; the selection, the
